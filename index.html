@@ -119,8 +119,8 @@
  *  0. KONFIGURASI (boleh diisi langsung agar pengguna tidak perlu input)
  * ===================================================================== */
 const APP_CONFIG = {
-  GOOGLE_CLIENT_ID: '',   // contoh: '1234567890-abcdefg.apps.googleusercontent.com'
-  GAS_WEBAPP_URL: ''      // contoh: 'https://script.google.com/macros/s/AKfycb.../exec'
+  GOOGLE_CLIENT_ID: '29454264510-ad2vt65i5j5clk60d55n6qo1uiffsuip.apps.googleusercontent.com',
+  GAS_WEBAPP_URL: 'https://script.google.com/macros/s/AKfycbxa6FNeRnPcuVL4i0VW2UauYshFLyDn-XtfwNCXgJQiYytmkS6zVTnZYoCh4tHkOyfz/exec'
 };
 
 const APP_VERSION = '1.0.0';
@@ -146,7 +146,8 @@ const LS = {
   VIEW: 'dtp.view',
   PENDING_LOGS: 'dtp.pendingLogs.',
   LOCALDB: 'dtp.localdb.',
-  SIZE_Q: 'dtp.sizeQuerySupported'
+  SIZE_Q: 'dtp.sizeQuerySupported',
+  QUICK: 'dtp.quickOrganize'
 };
 const SS = { SESSIONS: 'dtp.sessions', ACTIVE: 'dtp.active' };
 
@@ -1902,7 +1903,8 @@ const Explorer = {
           <div class="flex items-center gap-2">
             <button id="x-upload" class="${C.btnPrimary}">${ic('cloud-upload', 'size-4')}<span>Upload File</span></button>
             <button id="x-newfolder" class="${C.btnOutline}" title="Folder baru">${ic('folder-plus', 'size-4')}<span class="hidden lg:inline">Folder Baru</span></button>
-            <button id="x-organize" class="${C.btn} bg-gradient-to-r from-brand-600 to-teal-500 text-white shadow-sm hover:from-brand-700 hover:to-teal-600" title="Rapikan seluruh Drive otomatis">${ic('wand-sparkles', 'size-4')}<span class="hidden md:inline">Rapikan Drive</span></button>
+            <button id="x-quick" class="${C.btn} bg-gradient-to-r from-brand-600 to-teal-500 text-white shadow-sm hover:from-brand-700 hover:to-teal-600" title="Rapikan Drive langsung — 1 klik, tanpa pratinjau">${ic('zap', 'size-4')}<span class="hidden md:inline">Rapikan Langsung</span></button>
+            <button id="x-organize" class="${C.btnOutline}" title="Rapikan Drive dengan pratinjau sebelum diterapkan">${ic('wand-sparkles', 'size-4')}<span class="hidden xl:inline">Rapikan + Pratinjau</span></button>
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -1982,6 +1984,7 @@ const Explorer = {
     $('#x-upload', el).onclick = () => Uploader.open();
     $('#x-newfolder', el).onclick = () => Actions.newFolder();
     $('#x-organize', el).onclick = () => Organizer.open();
+    $('#x-quick', el).onclick = () => Organizer.quick();
 
     const content = $('#x-content', el);
     content.addEventListener('click', (e) => this.onContentClick(e));
@@ -3151,23 +3154,70 @@ const Organizer = {
         </div>
         <p class="flex items-start gap-2 rounded-xl bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">${ic('shield-check', 'size-4 shrink-0')}Semua perubahan dicatat di Log dan dapat dibatalkan (Undo) per item maupun per batch.</p>
       </div>`,
-      footer: `<button data-cancel class="${C.btnGhost}">Batal</button><button data-scan class="${C.btnPrimary}">${ic('scan-search', 'size-4')}Mulai Pindai</button>`
+      footer: `<button data-cancel class="${C.btnGhost} mr-auto">Batal</button><button data-direct class="${C.btnOutline}" title="Pindai lalu langsung terapkan tanpa pratinjau">${ic('zap', 'size-4')}Langsung Terapkan</button><button data-scan class="${C.btnPrimary}">${ic('scan-search', 'size-4')}Pindai &amp; Pratinjau</button>`
     });
-    $('[data-cancel]', m.el).onclick = () => m.close();
-    $('[data-scan]', m.el).onclick = () => {
+    const readOpts = () => {
       const el = m.el;
-      const opts = {
+      return {
         scope: ($('input[name="scope"]:checked', el) || {}).value || 'root',
         normalize: $('input[name="normalize"]', el).checked,
         create: $('input[name="create"]', el).checked,
         year: $('input[name="year"]', el).checked,
         shared: $('input[name="shared"]', el).checked
       };
-      this.scan(opts, m);
+    };
+    $('[data-cancel]', m.el).onclick = () => m.close();
+    $('[data-scan]', m.el).onclick = () => this.scan(readOpts(), m, 'preview');
+    $('[data-direct]', m.el).onclick = () => this.scan(readOpts(), m, 'direct');
+  },
+
+  /**
+   * RAPIKAN LANGSUNG — satu klik: pindai lalu langsung terapkan perubahan yang aman, tanpa pratinjau.
+   * Yang dijalankan hanya butir yang di mode pratinjau tercentang otomatis (folder berantakan + file lepas).
+   * Saran gaya penamaan, file di folder proyek, dan file tanpa aturan yang cocok dilewati.
+   */
+  quick() {
+    if (Busy.active) { toast(`Tunggu proses "${Busy.label}" selesai terlebih dahulu.`, 'warning'); return; }
+    if (!X.rootId) { toast('Data akun belum siap. Coba lagi sebentar.', 'warning'); return; }
+    const saved = store.get(LS.QUICK, {}) || {};
+    const scope = saved.scope === 'root' ? 'root' : 'messy';
+    const normalize = toBool(WS.config.auto_rename_messy_folders);
+    const create = toBool(WS.config.auto_create_missing_folders);
+    const row = (icon, cls, html) => `<li class="flex items-start gap-2.5">${ic(icon, `mt-0.5 size-4 shrink-0 ${cls}`)}<span>${html}</span></li>`;
+    const m = openModal({
+      title: 'Rapikan Langsung',
+      subtitle: `Akun aktif: <b>${esc(Auth.active)}</b>`,
+      icon: 'zap',
+      size: 'md',
+      body: `<div class="space-y-4">
+        <p class="text-sm leading-relaxed text-slate-600 dark:text-zinc-300">Sekali klik: DriveTidy memindai Drive lalu <b>langsung merapikannya</b> tanpa langkah pratinjau.</p>
+        <ul class="space-y-2 text-sm">
+          ${row(normalize ? 'circle-check' : 'circle-minus', normalize ? 'text-emerald-600' : 'text-slate-400', normalize ? 'Nama folder berantakan ("Untitled folder", "New Folder", "Copy of…", simbol &amp; kapitalisasi acak) dirapikan' : 'Perapian nama folder <b>nonaktif</b> (Pengaturan)')}
+          ${row('circle-check', 'text-emerald-600', `File dipindah ke folder kategori sesuai Aturan &amp; Kategori${create ? ', folder yang belum ada dibuat otomatis' : ' (folder yang belum ada dilewati)'}`)}
+          ${row('shield-check', 'text-sky-600', 'Dilewati demi keamanan: saran gaya penamaan, file di folder proyek, dan file tanpa aturan yang cocok')}
+        </ul>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label class="block"><span class="${C.label}">Cakupan</span>
+            <select name="qscope" class="${C.input}">
+              <option value="messy" ${scope === 'messy' ? 'selected' : ''}>Root + folder berantakan</option>
+              <option value="root" ${scope === 'root' ? 'selected' : ''}>Hanya file lepas di root</option>
+            </select></label>
+          <label class="flex items-end gap-2 pb-2 text-sm"><input type="checkbox" name="qshared" ${saved.shared ? 'checked' : ''}><span>Sertakan "Dibagikan ke Saya" (dibuat pintasan)</span></label>
+        </div>
+        <p class="flex items-start gap-2 rounded-xl bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">${ic('undo-2', 'size-4 shrink-0')}<span>Semua perubahan tercatat dan bisa dibatalkan sekaligus dengan tombol <b>Undo Semua</b> setelah selesai.</span></p>
+      </div>`,
+      footer: `<button data-cancel class="${C.btnGhost}">Batal</button><button data-go class="${C.btn} bg-gradient-to-r from-brand-600 to-teal-500 text-white shadow-sm hover:from-brand-700 hover:to-teal-600" autofocus>${ic('zap', 'size-4')}Rapikan Sekarang</button>`
+    });
+    $('[data-cancel]', m.el).onclick = () => m.close();
+    $('[data-go]', m.el).onclick = () => {
+      const qscope = $('select[name="qscope"]', m.el).value === 'root' ? 'root' : 'messy';
+      const shared = $('input[name="qshared"]', m.el).checked;
+      store.set(LS.QUICK, { scope: qscope, shared });
+      this.scan({ scope: qscope, normalize, create, year: true, shared }, m, 'direct');
     };
   },
 
-  async scan(opts, m) {
+  async scan(opts, m, mode = 'preview') {
     const steps = [
       ['Memindai folder milik Anda', 'folder-search'],
       ['Memindai file', 'files'],
@@ -3231,8 +3281,12 @@ const Organizer = {
       const plan = this.buildPlan({ folders, files, shared, shortcutTargets, opts, rootId });
       state[3].s = 'done'; paint();
       Busy.end();
-      m.close();
-      this.preview(plan);
+      if (mode === 'direct') {
+        await this.execute(plan, m, { direct: true });
+      } else {
+        m.close();
+        this.preview(plan);
+      }
     } catch (e) {
       Busy.end();
       m.setDismissible(true);
@@ -3577,27 +3631,56 @@ const Organizer = {
     render();
   },
 
-  async execute(plan, m) {
+  async execute(plan, m, { direct = false } = {}) {
     const renames = plan.renames.filter((r) => r.checked && r.newName.trim() && r.newName.trim() !== r.oldName);
     const moves = plan.moves.filter((mv) => mv.checked && !mv.blocked);
     const keyOf = (mv) => `${mv.target.baseId}/${mv.target.segments.join('/').toLowerCase()}`;
     const targets = new Map();
     moves.forEach((mv) => { if (!targets.has(keyOf(mv))) targets.set(keyOf(mv), mv.target); });
     const total = renames.length + targets.size + moves.length;
-    if (!total) return;
-    const ok = await confirmDialog({
-      title: 'Terapkan perubahan?',
-      icon: 'play',
-      message: `Akan dijalankan: <b>${renames.length}</b> rename folder, persiapan <b>${targets.size}</b> folder tujuan, dan <b>${moves.length}</b> pemindahan/pintasan file pada akun <b>${esc(Auth.active)}</b>.<br><br>Semua tercatat di Log &amp; bisa di-Undo.`,
-      confirmText: 'Ya, Terapkan'
-    });
-    if (!ok) return;
+    const skipped = {
+      style: plan.renames.filter((r) => !r.checked).length,
+      optional: plan.moves.filter((mv) => !mv.checked && mv.optional).length,
+      blocked: plan.moves.filter((mv) => mv.blocked).length,
+      unmatched: plan.unmatched
+    };
+    const skippedHtml = () => {
+      const parts = [];
+      if (skipped.style) parts.push(`${skipped.style} saran gaya penamaan folder`);
+      if (skipped.optional) parts.push(`${skipped.optional} file di folder proyek`);
+      if (skipped.blocked) parts.push(`${skipped.blocked} file yang folder tujuannya belum ada`);
+      if (skipped.unmatched) parts.push(`${skipped.unmatched} file tanpa aturan yang cocok`);
+      if (!direct || !parts.length) return '';
+      return `<div class="flex items-start gap-2 rounded-xl bg-sky-50 p-3 text-xs text-sky-800 dark:bg-sky-500/10 dark:text-sky-300">${ic('shield-check', 'size-4 shrink-0')}<div>Dilewati demi keamanan: ${parts.join(', ')}. Gunakan <b>Rapikan + Pratinjau</b> untuk meninjau dan memilihnya satu per satu.</div></div>`;
+    };
+    if (!total) {
+      if (direct) {
+        m.setDismissible(true);
+        m.setTitle('Drive Anda sudah rapi', `Akun aktif: <b>${esc(Auth.active)}</b>`);
+        m.setBody(`<div class="space-y-4 py-2"><div class="flex flex-col items-center py-2 text-center">
+          <span class="grid size-14 place-items-center rounded-2xl bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15">${ic('badge-check', 'size-7')}</span>
+          <p class="mt-3 text-sm text-slate-600 dark:text-zinc-300">Tidak ada folder berantakan atau file lepas yang perlu dirapikan pada cakupan ini.</p></div>${skippedHtml()}</div>`);
+        m.setFooter(`<button data-review class="${C.btnOutline} mr-auto">${ic('wand-sparkles', 'size-4')}Rapikan + Pratinjau</button><button data-close class="${C.btnPrimary}">Tutup</button>`);
+        $('[data-close]', m.foot).onclick = () => m.close();
+        $('[data-review]', m.foot).onclick = () => { m.close(); this.open(); };
+      }
+      return;
+    }
+    if (!direct) {
+      const ok = await confirmDialog({
+        title: 'Terapkan perubahan?',
+        icon: 'play',
+        message: `Akan dijalankan: <b>${renames.length}</b> rename folder, persiapan <b>${targets.size}</b> folder tujuan, dan <b>${moves.length}</b> pemindahan/pintasan file pada akun <b>${esc(Auth.active)}</b>.<br><br>Semua tercatat di Log &amp; bisa di-Undo.`,
+        confirmText: 'Ya, Terapkan'
+      });
+      if (!ok) return;
+    }
 
     Busy.begin('Rapikan Drive');
     m.setDismissible(false);
     m.setTitle('Menerapkan perubahan…', `Jangan tutup tab ini sampai selesai — akun <b>${esc(Auth.active)}</b>`);
     const batch = LogQ.newBatch('O');
-    const st = { done: 0, ok: 0, fail: [], phase: '', stop: false, created: 0 };
+    const st = { done: 0, ok: 0, fail: [], phase: '', stop: false, created: 0, renamed: 0, moved: 0, shortcuts: 0 };
     const paint = () => {
       const pct = (st.done / total) * 100;
       m.setBody(`<div class="space-y-4 py-2">
@@ -3623,6 +3706,7 @@ const Organizer = {
       await Drive.update(r.id, { name: newName }, { fields: 'id,name' });
       plan.index.rename(r.id, newName);
       LogQ.add({ batch_id: batch, action_type: 'FOLDER_RENAMED', item_id: r.id, old_name: r.oldName, new_name: newName, old_parent_id: r.parentId, new_parent_id: r.parentId });
+      st.renamed++;
     }, { chunkSize: 10, pauseMs: 350, shouldStop: () => st.stop, onProgress: (d, n, r, res) => record(res, r.oldName) });
 
     // Tahap 2 — siapkan / buat folder tujuan
@@ -3662,10 +3746,12 @@ const Organizer = {
         if ((f.parents || []).includes(d.id)) return;
         await Drive.move(f.id, d.id, f.parents || []);
         LogQ.add({ batch_id: batch, action_type: 'FILE_MOVED', item_id: f.id, old_name: `${mv.from} › ${f.name}`, new_name: `${d.label} › ${f.name}`, old_parent_id: (f.parents || []).join(','), new_parent_id: d.id });
+        st.moved++;
       } else {
         const targetId = f.mimeType === SHORTCUT_MIME && f.shortcutDetails ? f.shortcutDetails.targetId : f.id;
         const sc = await Drive.create({ name: f.name, mimeType: SHORTCUT_MIME, parents: [d.id], shortcutDetails: { targetId } }, 'id,name');
         LogQ.add({ batch_id: batch, action_type: 'SHORTCUT_CREATED', item_id: sc.id, old_name: `${mv.from} › ${f.name}`, new_name: `${d.label} › ${f.name}`, new_parent_id: d.id });
+        st.shortcuts++;
       }
     }, { chunkSize: 10, pauseMs: 400, shouldStop: () => st.stop, onProgress: (d, n, mv, res) => record(res, mv.file.name) });
 
@@ -3683,8 +3769,12 @@ const Organizer = {
     m.setBody(`<div class="space-y-4 py-2">
       <div class="flex flex-col items-center py-2 text-center">
         <span class="grid size-14 place-items-center rounded-2xl ${st.fail.length ? 'bg-amber-100 text-amber-600 dark:bg-amber-500/15' : 'bg-emerald-100 text-emerald-600 dark:bg-emerald-500/15'}">${ic(st.fail.length ? 'triangle-alert' : 'party-popper', 'size-7')}</span>
-        <p class="mt-3 text-sm text-slate-600 dark:text-zinc-300"><b>${st.ok}</b> langkah berhasil${st.fail.length ? `, <b>${st.fail.length}</b> gagal` : ''}${st.created ? ` · <b>${st.created}</b> folder baru dibuat` : ''}${stopped ? ' · proses dihentikan pengguna' : ''}.</p>
+        <p class="mt-3 text-sm text-slate-600 dark:text-zinc-300"><b>${st.ok}</b> langkah berhasil${st.fail.length ? `, <b>${st.fail.length}</b> gagal` : ''}${stopped ? ' · proses dihentikan pengguna' : ''}.</p>
       </div>
+      <div class="grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+        ${[[st.renamed, 'Folder dirapikan'], [st.created, 'Folder baru'], [st.moved, 'File dipindahkan'], [st.shortcuts, 'Pintasan dibuat']].map(([n, l]) => `<div class="rounded-xl bg-slate-50 p-3 dark:bg-zinc-950"><div class="text-lg font-extrabold tabular-nums">${n}</div><div class="text-[11px] text-slate-500 dark:text-zinc-400">${l}</div></div>`).join('')}
+      </div>
+      ${skippedHtml()}
       ${st.fail.length ? `<details class="rounded-xl border border-rose-200 bg-rose-50/50 p-3 text-xs dark:border-rose-900 dark:bg-rose-500/5"><summary class="font-semibold text-rose-700 dark:text-rose-300">Lihat ${st.fail.length} galat</summary><ul class="mt-2 max-h-48 list-disc space-y-1 overflow-y-auto pl-5 text-rose-800 dark:text-rose-300">${st.fail.slice(0, 200).map((f) => `<li>${esc(f)}</li>`).join('')}</ul></details>` : ''}
     </div>`);
     m.setFooter(`<button data-undo class="${C.btnOutline} mr-auto">${ic('undo-2', 'size-4')}Undo Semua</button><button data-logs class="${C.btnOutline}">${ic('history', 'size-4')}Lihat Log</button><button data-close class="${C.btnPrimary}">Selesai</button>`);
@@ -4568,7 +4658,8 @@ const NAV = [
   { id: 'shared_drives', label: 'Shared Drives', icon: 'users', scope: true },
   { id: 'shared_with_me', label: 'Dibagikan ke Saya', icon: 'share-2', scope: true },
   { header: 'Alat' },
-  { id: 'organize', label: 'Rapikan Seluruh Drive', icon: 'wand-sparkles', action: () => Organizer.open() },
+  { id: 'quick', label: 'Rapikan Langsung', icon: 'zap', action: () => Organizer.quick() },
+  { id: 'organize', label: 'Rapikan + Pratinjau', icon: 'wand-sparkles', action: () => Organizer.open() },
   { id: 'rules', label: 'Aturan & Kategori', icon: 'list-filter' },
   { id: 'logs', label: 'Log & Undo', icon: 'history' },
   { id: 'settings', label: 'Pengaturan', icon: 'settings' }
@@ -4660,7 +4751,7 @@ const Views = {
       return `<button data-nav="${n.id}" class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition ${on ? 'bg-brand-50 text-brand-800 dark:bg-brand-950/60 dark:text-brand-200' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white'}">
         ${ic(n.icon, `size-[18px] ${on ? 'text-brand-600 dark:text-brand-400' : 'text-slate-400 dark:text-zinc-500'}`)}<span class="flex-1 text-left">${esc(n.label)}</span>
         ${n.id === 'logs' && LogQ.pending.length ? `<span class="${C.badge} bg-amber-100 text-amber-700">${LogQ.pending.length}</span>` : ''}
-        ${n.id === 'organize' ? `<span class="${C.badge} bg-gradient-to-r from-brand-600 to-teal-500 text-white">AI</span>` : ''}</button>`;
+        ${n.id === 'quick' ? `<span class="${C.badge} bg-gradient-to-r from-brand-600 to-teal-500 text-white">1 klik</span>` : ''}</button>`;
     }).join('');
     $$('[data-nav]', $('#nav')).forEach((b) => {
       b.onclick = () => {
