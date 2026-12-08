@@ -134,7 +134,7 @@ const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
-const FILE_FIELDS = 'id,name,mimeType,size,modifiedTime,createdTime,parents,owners(displayName,emailAddress,me),webViewLink,iconLink,driveId,shortcutDetails(targetId,targetMimeType),capabilities(canMoveItemWithinDrive,canRename,canAddChildren,canTrash,canDownload,canEdit)';
+const FILE_FIELDS = 'id,name,mimeType,size,modifiedTime,createdTime,parents,owners(displayName,emailAddress,me),webViewLink,iconLink,thumbnailLink,hasThumbnail,fileExtension,originalFilename,driveId,shortcutDetails(targetId,targetMimeType),capabilities(canMoveItemWithinDrive,canRename,canAddChildren,canTrash,canDownload,canEdit)';
 const LIST_FIELDS = `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`;
 const MB = 1024 * 1024;
 const MULTIPART_LIMIT = 5 * MB;
@@ -1094,16 +1094,80 @@ const NATIVE_EXT = {
 };
 const EXT_GROUPS = {
   pdf: ['pdf'],
-  document: ['doc', 'docx', 'dot', 'dotx', 'odt', 'rtf', 'txt', 'md', 'pages', 'gdoc'],
-  spreadsheet: ['xls', 'xlsx', 'xlsm', 'csv', 'tsv', 'ods', 'numbers', 'gsheet'],
-  presentation: ['ppt', 'pptx', 'pps', 'ppsx', 'odp', 'key', 'gslides'],
-  image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'tif', 'tiff', 'svg', 'raw', 'ico', 'gdraw'],
-  video: ['mp4', 'mov', 'avi', 'mkv', 'webm', '3gp', 'm4v', 'wmv', 'flv', 'gvid'],
-  audio: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'wma'],
+  document: ['doc', 'docx', 'docm', 'dot', 'dotx', 'dotm', 'odt', 'ott', 'rtf', 'txt', 'md', 'pages', 'wps', 'wpt', 'hwp', 'gdoc'],
+  spreadsheet: ['xls', 'xlsx', 'xlsm', 'xlsb', 'xlt', 'xltx', 'csv', 'tsv', 'ods', 'numbers', 'et', 'ett', 'gsheet'],
+  presentation: ['ppt', 'pptx', 'pptm', 'pps', 'ppsx', 'pot', 'potx', 'odp', 'key', 'dps', 'dpt', 'gslides'],
+  image: ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'webp', 'heic', 'heif', 'avif', 'bmp', 'tif', 'tiff', 'svg', 'raw', 'dng', 'cr2', 'nef', 'ico', 'gdraw'],
+  video: ['mp4', 'mov', 'avi', 'mkv', 'webm', '3gp', '3g2', 'm4v', 'wmv', 'flv', 'mpg', 'mpeg', 'mts', 'm2ts', 'ts', 'gvid'],
+  audio: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'wma', 'amr', 'aiff', 'aif', 'mid', 'midi'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso']
 };
 const EXT_TO_CAT = {};
 Object.entries(EXT_GROUPS).forEach(([cat, exts]) => exts.forEach((e) => { EXT_TO_CAT[e] = cat; }));
+
+/** MIME baku per ekstensi — dipakai saat upload, perbaikan jenis file, dan deteksi. */
+const MIME_BY_EXT = {
+  pdf: 'application/pdf',
+  doc: 'application/msword', dot: 'application/msword', wps: 'application/msword', wpt: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  dotx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+  docm: 'application/vnd.ms-word.document.macroEnabled.12', dotm: 'application/vnd.ms-word.template.macroEnabled.12',
+  odt: 'application/vnd.oasis.opendocument.text', ott: 'application/vnd.oasis.opendocument.text-template',
+  rtf: 'application/rtf', txt: 'text/plain', md: 'text/markdown',
+  xls: 'application/vnd.ms-excel', xlt: 'application/vnd.ms-excel', et: 'application/vnd.ms-excel', ett: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xltx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
+  xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12', xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  ppt: 'application/vnd.ms-powerpoint', pps: 'application/vnd.ms-powerpoint', pot: 'application/vnd.ms-powerpoint', dps: 'application/vnd.ms-powerpoint', dpt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ppsx: 'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
+  potx: 'application/vnd.openxmlformats-officedocument.presentationml.template',
+  pptm: 'application/vnd.ms-powerpoint.presentation.macroEnabled.12',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff', svg: 'image/svg+xml', ico: 'image/x-icon',
+  mp4: 'video/mp4', m4v: 'video/x-m4v', mov: 'video/quicktime', avi: 'video/x-msvideo', mkv: 'video/x-matroska', webm: 'video/webm',
+  '3gp': 'video/3gpp', '3g2': 'video/3gpp2', wmv: 'video/x-ms-wmv', flv: 'video/x-flv', mpg: 'video/mpeg', mpeg: 'video/mpeg', mts: 'video/mp2t', m2ts: 'video/mp2t',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/opus',
+  flac: 'audio/flac', wma: 'audio/x-ms-wma', amr: 'audio/amr', aiff: 'audio/aiff', aif: 'audio/aiff', mid: 'audio/midi', midi: 'audio/midi',
+  zip: 'application/zip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed', tar: 'application/x-tar', gz: 'application/gzip', tgz: 'application/gzip'
+};
+/** Ekstensi Office/PDF: MIME bawaan browser sering salah (WPS Office, octet-stream, zip), jadi selalu pakai MIME baku. */
+const OFFICE_EXTS = new Set(['pdf', 'doc', 'docx', 'docm', 'dot', 'dotx', 'dotm', 'odt', 'ott', 'rtf', 'wps', 'wpt', 'xls', 'xlsx', 'xlsm', 'xlsb', 'xlt', 'xltx', 'ods', 'csv', 'et', 'ett', 'ppt', 'pptx', 'pptm', 'pps', 'ppsx', 'pot', 'potx', 'odp', 'dps', 'dpt']);
+const GENERIC_MIMES = new Set(['', 'application/octet-stream', 'binary/octet-stream', 'application/x-download', 'application/force-download', 'application/download', 'application/unknown', 'application/binary', 'application/x-unknown']);
+const ZIP_MIMES = new Set(['application/zip', 'application/x-zip-compressed', 'application/x-zip', 'multipart/x-zip']);
+/** MIME alternatif/tidak standar → ekstensi (WPS Office, aplikasi lama, aplikasi HP). */
+const EXT_BY_MIME = {};
+Object.entries(MIME_BY_EXT).forEach(([e, m]) => { const k = m.toLowerCase(); if (!EXT_BY_MIME[k]) EXT_BY_MIME[k] = e; });
+const MIME_ALIASES = {
+  'application/x-pdf': 'pdf', 'application/acrobat': 'pdf', 'application/vnd.pdf': 'pdf', 'text/pdf': 'pdf', 'text/x-pdf': 'pdf',
+  'application/x-msword': 'doc', 'application/vnd.msword': 'doc', 'application/doc': 'doc', 'application/vnd.ms-word': 'doc', 'application/kswps': 'doc',
+  'text/rtf': 'rtf', 'application/x-rtf': 'rtf',
+  'application/x-mspowerpoint': 'ppt', 'application/mspowerpoint': 'ppt', 'application/powerpoint': 'ppt', 'application/vnd.mspowerpoint': 'ppt', 'application/ksdps': 'ppt',
+  'application/x-msexcel': 'xls', 'application/x-excel': 'xls', 'application/excel': 'xls', 'application/vnd.msexcel': 'xls', 'application/kset': 'xls',
+  'image/jpg': 'jpg', 'image/pjpeg': 'jpg', 'image/x-png': 'png', 'image/x-ms-bmp': 'bmp',
+  'audio/mp3': 'mp3', 'audio/x-mp3': 'mp3', 'audio/x-mpeg': 'mp3', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/x-m4a': 'm4a', 'audio/x-aac': 'aac', 'audio/x-flac': 'flac', 'audio/amr-wb': 'amr',
+  'video/x-mp4': 'mp4', 'video/avi': 'avi', 'video/msvideo': 'avi', 'video/x-ms-asf': 'wmv'
+};
+Object.assign(EXT_BY_MIME, MIME_ALIASES);
+const WPS_EXT_FIX = { wps: 'doc', wpt: 'dot', et: 'xls', ett: 'xlt', dps: 'ppt', dpt: 'pot' };
+const WPS_MIME_EXTS = ['doc', 'docx', 'dot', 'dotx', 'rtf', 'wps', 'wpt', 'xls', 'xlsx', 'xlt', 'xltx', 'et', 'ett', 'ppt', 'pptx', 'pot', 'potx', 'dps', 'dpt', 'pdf'];
+/** MIME yang membuat Google Drive tidak mengenali file (dipindai oleh fitur Perbaiki Jenis File). */
+const BAD_MIMES = [...GENERIC_MIMES].filter(Boolean).concat([...ZIP_MIMES], Object.keys(MIME_ALIASES).filter((m) => /^application\/|^text\/(x-)?pdf|^text\/rtf/.test(m)), WPS_MIME_EXTS.map((e) => `application/wps-office.${e}`));
+
+const isGenericMime = (m) => GENERIC_MIMES.has(String(m || '').toLowerCase());
+const isZipMime = (m) => ZIP_MIMES.has(String(m || '').toLowerCase());
+const isWpsMime = (m) => /wps-office|^application\/k(swps|set|sdps)$/.test(String(m || '').toLowerCase());
+/** Ekstensi yang tersirat dari MIME (termasuk MIME WPS & alias). '' jika tidak diketahui. */
+function mimeToExt(mime) {
+  const m = String(mime || '').toLowerCase().trim();
+  if (!m) return '';
+  const wps = /^application\/(?:vnd\.)?wps-office\.([a-z0-9]+)$/.exec(m);
+  if (wps) return WPS_EXT_FIX[wps[1]] || wps[1];
+  return EXT_BY_MIME[m] || '';
+}
+
 
 const TYPE_META = {
   folder: { icon: 'folder', color: 'text-amber-500', bg: 'bg-amber-50 dark:bg-amber-500/10', label: 'Folder' },
@@ -1142,15 +1206,25 @@ const SIZE_FILTERS = [
 ];
 
 /** Query Drive API (q) per jenis file — dipakai untuk pencarian global. */
+const mimesFor = (cat) => {
+  const set = new Set();
+  Object.entries(MIME_BY_EXT).forEach(([e, m]) => { if (EXT_TO_CAT[e] === cat) set.add(m); });
+  Object.entries(MIME_ALIASES).forEach(([m, e]) => { if (EXT_TO_CAT[e] === cat) set.add(m); });
+  WPS_MIME_EXTS.forEach((e) => { if (EXT_TO_CAT[WPS_EXT_FIX[e] || e] === cat) set.add(`application/wps-office.${e}`); });
+  return [...set];
+};
+const anyMime = (list) => `(${list.map((m) => `mimeType = '${m}'`).join(' or ')})`;
+const UNKNOWN_Q = ['application/octet-stream', 'binary/octet-stream'];
+const OFFICE_ZIP_Q = ['application/zip', 'application/x-zip-compressed'];
 const TYPE_QUERY = {
   folder: `mimeType = '${FOLDER_MIME}'`,
-  pdf: "mimeType = 'application/pdf'",
-  document: "(mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/msword' or mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' or mimeType = 'application/vnd.oasis.opendocument.text' or mimeType = 'application/rtf' or mimeType = 'text/plain' or mimeType = 'text/markdown')",
-  spreadsheet: "(mimeType = 'application/vnd.google-apps.spreadsheet' or mimeType = 'application/vnd.ms-excel' or mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or mimeType = 'application/vnd.oasis.opendocument.spreadsheet' or mimeType = 'text/csv' or mimeType = 'text/tab-separated-values')",
-  presentation: "(mimeType = 'application/vnd.google-apps.presentation' or mimeType = 'application/vnd.ms-powerpoint' or mimeType = 'application/vnd.openxmlformats-officedocument.presentationml.presentation' or mimeType = 'application/vnd.oasis.opendocument.presentation')",
-  image: "(mimeType contains 'image/' or mimeType = 'application/vnd.google-apps.drawing')",
-  media: "(mimeType contains 'video/' or mimeType contains 'audio/')",
-  archive: "(mimeType = 'application/zip' or mimeType = 'application/x-zip-compressed' or mimeType = 'application/x-rar-compressed' or mimeType = 'application/vnd.rar' or mimeType = 'application/x-7z-compressed' or mimeType = 'application/x-tar' or mimeType = 'application/gzip' or mimeType = 'application/x-gzip')"
+  pdf: anyMime([...mimesFor('pdf'), ...UNKNOWN_Q]),
+  document: anyMime(['application/vnd.google-apps.document', ...mimesFor('document'), ...UNKNOWN_Q, ...OFFICE_ZIP_Q]),
+  spreadsheet: anyMime(['application/vnd.google-apps.spreadsheet', ...mimesFor('spreadsheet'), ...UNKNOWN_Q, ...OFFICE_ZIP_Q]),
+  presentation: anyMime(['application/vnd.google-apps.presentation', ...mimesFor('presentation'), ...UNKNOWN_Q, ...OFFICE_ZIP_Q]),
+  image: `(mimeType contains 'image/' or mimeType = 'application/vnd.google-apps.drawing' or ${UNKNOWN_Q.map((m) => `mimeType = '${m}'`).join(' or ')})`,
+  media: `(mimeType contains 'video/' or mimeType contains 'audio/' or mimeType = 'application/vnd.google-apps.vid' or ${UNKNOWN_Q.map((m) => `mimeType = '${m}'`).join(' or ')})`,
+  archive: anyMime([...mimesFor('archive'), 'application/x-rar-compressed', 'application/x-rar', 'application/x-gzip', ...OFFICE_ZIP_Q, ...UNKNOWN_Q])
 };
 
 /** Format ekspor untuk file native Google Workspace. */
@@ -1180,45 +1254,135 @@ const EXPORT_FORMATS = {
 const isNative = (mime) => String(mime || '').startsWith('application/vnd.google-apps.');
 const isFolder = (item) => item && (item.mimeType === FOLDER_MIME || item._isDrive || (item.mimeType === SHORTCUT_MIME && item.shortcutDetails && item.shortcutDetails.targetMimeType === FOLDER_MIME));
 
-function fileExt(name, mime) {
+/** Ekstensi pada nama file — wajib memuat huruf (agar "Versi 1.0" tidak dianggap ekstensi "0"). */
+const NAME_EXT_RE = /\.([A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*)$/;
+function nameExt(name) {
+  const m = NAME_EXT_RE.exec(String(name || '').trim());
+  return m && m[1].length <= 10 ? m[1].toLowerCase() : '';
+}
+/** Ekstensi file: dari nama → field Drive (fileExtension/originalFilename) → MIME. */
+function fileExt(name, mime, item) {
   if (NATIVE_EXT[mime]) return NATIVE_EXT[mime];
-  const m = /\.([A-Za-z0-9]{1,10})$/.exec(String(name || ''));
-  return m ? m[1].toLowerCase() : '';
+  const fromName = nameExt(name);
+  if (fromName && (EXT_TO_CAT[fromName] || MIME_BY_EXT[fromName])) return fromName;
+  if (item) {
+    const fe = String(item.fileExtension || '').toLowerCase();
+    if (fe && (EXT_TO_CAT[fe] || MIME_BY_EXT[fe])) return fe;
+    const oe = nameExt(item.originalFilename);
+    if (oe && (EXT_TO_CAT[oe] || MIME_BY_EXT[oe])) return oe;
+  }
+  return mimeToExt(mime) || fromName;
 }
 
 function mimeCategory(mime = '', ext = '') {
-  mime = String(mime || '');
+  mime = String(mime || '').toLowerCase().trim();
   if (mime === FOLDER_MIME) return 'folder';
   if (mime === SHORTCUT_MIME) return 'shortcut';
-  if (mime === 'application/pdf') return 'pdf';
   if (mime === 'application/vnd.google-apps.document') return 'document';
   if (mime === 'application/vnd.google-apps.spreadsheet') return 'spreadsheet';
   if (mime === 'application/vnd.google-apps.presentation') return 'presentation';
   if (mime === 'application/vnd.google-apps.drawing') return 'image';
+  if (mime === 'application/vnd.google-apps.vid') return 'video';
+  const extCat = EXT_TO_CAT[ext] || '';
+  // MIME umum/tidak standar (octet-stream, WPS Office, zip untuk file Office) → percayai ekstensi.
+  if (extCat && (isGenericMime(mime) || isWpsMime(mime) || (isZipMime(mime) && extCat !== 'archive') || MIME_ALIASES[mime])) return extCat;
+  const mimeCat = EXT_TO_CAT[mimeToExt(mime)];
+  if (mimeCat) return mimeCat;
   if (mime.startsWith('image/')) return 'image';
   if (mime.startsWith('video/')) return 'video';
   if (mime.startsWith('audio/')) return 'audio';
+  if (/pdf/.test(mime)) return 'pdf';
+  if (/wordprocessingml|msword|ms-word|opendocument\.text|rtf/.test(mime)) return 'document';
+  if (/spreadsheetml|ms-excel|msexcel|opendocument\.spreadsheet|csv|tab-separated/.test(mime)) return 'spreadsheet';
+  if (/presentationml|powerpoint|opendocument\.presentation/.test(mime)) return 'presentation';
+  if (extCat) return extCat;
   if (/zip|rar|7z|x-tar|gzip|x-bzip|x-xz|compressed|iso9660/.test(mime)) return 'archive';
-  if (/wordprocessingml|msword|opendocument\.text|rtf/.test(mime)) return 'document';
-  if (/spreadsheetml|ms-excel|opendocument\.spreadsheet|text\/csv|tab-separated/.test(mime)) return 'spreadsheet';
-  if (/presentationml|ms-powerpoint|opendocument\.presentation/.test(mime)) return 'presentation';
-  if (EXT_TO_CAT[ext]) return EXT_TO_CAT[ext];
   if (mime.startsWith('text/')) return 'document';
   return 'other';
 }
 
-/** Menambahkan properti turunan (_ext, _cat) ke item hasil Drive API. */
+/** File biner yang MIME-nya tidak standar sehingga Google Drive gagal mempratinjau/membukanya. */
+function needsMimeFix(item) {
+  if (!item || item._isDrive || isFolder(item) || item.mimeType === SHORTCUT_MIME || isNative(item.mimeType)) return false;
+  const ext = item._decorated ? item._ext : fileExt(item.name, item.mimeType, item);
+  const want = MIME_BY_EXT[ext];
+  if (!want) return false;
+  const m = String(item.mimeType || '').toLowerCase();
+  if (m === want.toLowerCase()) return false;
+  if (isGenericMime(m) || isWpsMime(m)) return true;
+  if (isZipMime(m)) return EXT_TO_CAT[ext] !== 'archive';
+  // Alias lama (application/x-pdf, application/x-msword, dll.) hanya diperbaiki untuk dokumen Office/PDF.
+  return OFFICE_EXTS.has(ext) && mimeToExt(m) === ext && !!MIME_ALIASES[m];
+}
+
+/** MIME yang dikirim saat upload: MIME baku untuk Office/PDF, MIME browser untuk lainnya bila wajar. */
+function uploadMimeFor(file) {
+  const ext = nameExt(file.name);
+  const canonical = MIME_BY_EXT[ext] || '';
+  const t = String(file.type || '').toLowerCase();
+  if (canonical && (OFFICE_EXTS.has(ext) || !t || isGenericMime(t) || isWpsMime(t) || isZipMime(t) || MIME_ALIASES[t])) return canonical;
+  if (t && !isGenericMime(t) && !isWpsMime(t)) return file.type;
+  return canonical;
+}
+
+const NATIVE_LABEL = {
+  'application/vnd.google-apps.document': 'Google Docs',
+  'application/vnd.google-apps.spreadsheet': 'Google Sheets',
+  'application/vnd.google-apps.presentation': 'Google Slides',
+  'application/vnd.google-apps.drawing': 'Google Drawings',
+  'application/vnd.google-apps.form': 'Google Forms',
+  'application/vnd.google-apps.site': 'Google Sites',
+  'application/vnd.google-apps.script': 'Apps Script',
+  'application/vnd.google-apps.jam': 'Jamboard',
+  'application/vnd.google-apps.map': 'My Maps',
+  'application/vnd.google-apps.vid': 'Google Vids'
+};
+
+/** Menambahkan properti turunan (_ext, _cat, _badMime) ke item hasil Drive API. */
 function decorate(item) {
   if (!item || item._decorated) return item;
   item._decorated = true;
-  item._ext = fileExt(item.name, item.mimeType);
-  let cat = mimeCategory(item.mimeType, item._ext);
+  item._ext = fileExt(item.name, item.mimeType, item);
+  const cat = mimeCategory(item.mimeType, item._ext);
   if (cat === 'shortcut' && item.shortcutDetails) {
     const tm = item.shortcutDetails.targetMimeType || '';
+    item._targetMime = tm;
     item._targetCat = mimeCategory(tm, fileExt(item.name, tm));
   }
   item._cat = cat;
+  item._badMime = needsMimeFix(item);
   return item;
+}
+
+/** Label jenis yang tampil di kartu/daftar: DOCX, PDF, PPTX, JPG, MP4, Google Slides, dst. */
+function typeLabel(item) {
+  if (item._isDrive) return 'Shared Drive';
+  decorate(item);
+  if (item.mimeType === FOLDER_MIME) return 'Folder';
+  const mime = item.mimeType === SHORTCUT_MIME ? (item._targetMime || '') : item.mimeType;
+  if (mime === FOLDER_MIME) return 'Pintasan folder';
+  if (NATIVE_LABEL[mime]) return NATIVE_LABEL[mime];
+  const ext = item.mimeType === SHORTCUT_MIME ? fileExt(item.name, mime) : item._ext;
+  if (ext && !NATIVE_EXT[mime]) return ext.toUpperCase();
+  const cat = item._cat === 'shortcut' ? item._targetCat : item._cat;
+  return (TYPE_META[cat] || TYPE_META.other).label;
+}
+
+/** Jenis pratinjau di dalam aplikasi. */
+function previewKind(item) {
+  decorate(item);
+  const mime = item.mimeType === SHORTCUT_MIME ? (item._targetMime || '') : item.mimeType;
+  const cat = item._cat === 'shortcut' ? item._targetCat : item._cat;
+  if (mime === FOLDER_MIME) return '';
+  if (mime === 'application/vnd.google-apps.document' || mime === 'application/vnd.google-apps.spreadsheet' || mime === 'application/vnd.google-apps.presentation' || mime === 'application/vnd.google-apps.drawing') return 'gexport';
+  if (isNative(mime)) return 'drive';
+  if (cat === 'image') return ['heic', 'heif', 'tif', 'tiff', 'raw', 'dng', 'cr2', 'nef'].includes(item._ext) ? 'drive' : 'image';
+  if (cat === 'video') return 'video';
+  if (cat === 'audio') return 'audio';
+  if (cat === 'pdf') return 'pdf';
+  if (['txt', 'md', 'csv', 'tsv'].includes(item._ext)) return 'text';
+  if (cat === 'document' || cat === 'spreadsheet' || cat === 'presentation') return 'drive';
+  return 'drive';
 }
 
 function itemMeta(item) {
@@ -1275,8 +1439,9 @@ function folderKey(name) {
 function describeFile(file) {
   const name = String(file.name || '');
   const mime = file.mimeType || '';
-  const ext = fileExt(name, mime);
-  const base = NATIVE_EXT[mime] ? name : name.replace(/\.[A-Za-z0-9]{1,10}$/, '');
+  const ext = fileExt(name, mime, file);
+  const nx = nameExt(name);
+  const base = NATIVE_EXT[mime] || !nx ? name : name.slice(0, -(nx.length + 1));
   const norm = normText(base);
   return { name, base, ext, norm, tokens: new Set(norm.split(' ').filter(Boolean)), mimeCat: mimeCategory(mime, ext) };
 }
@@ -1488,9 +1653,9 @@ function analyzeFolderName(folder, ctx = {}) {
 /** Merapikan nama file saat upload: prefix YYYY-MM-DD_ + bersihkan spasi/simbol acak. */
 function tidyFileName(name, date = new Date()) {
   const raw = String(name || '').trim();
-  const m = /^(.+?)(\.[A-Za-z0-9]{1,10})?$/.exec(raw) || [raw, raw, ''];
-  let base = m[1] || raw;
-  const ext = (m[2] || '').toLowerCase();
+  const nx = nameExt(raw);
+  let base = nx && raw.length > nx.length + 1 ? raw.slice(0, -(nx.length + 1)) : raw;
+  const ext = nx && base !== raw ? `.${nx}` : '';
   let prefix = ymd(date);
   const dm = /^(\d{4})[-_.](\d{2})[-_.](\d{2})[\s_-]*/.exec(base);
   if (dm) { prefix = `${dm[1]}-${dm[2]}-${dm[3]}`; base = base.slice(dm[0].length); }
@@ -1988,6 +2153,7 @@ const Explorer = {
 
     const content = $('#x-content', el);
     content.addEventListener('click', (e) => this.onContentClick(e));
+    $('#x-status', el).addEventListener('click', (e) => { if (e.target.closest('[data-act]')) this.onContentClick(e); });
     content.addEventListener('dblclick', (e) => {
       const row = e.target.closest('[data-item]');
       if (!row || e.target.closest('[data-check],[data-menu]')) return;
@@ -2012,6 +2178,7 @@ const Explorer = {
       if (a === 'reset-filters') { X.type = 'all'; X.size = 'all'; X.query = ''; $('#x-search').value = ''; this.render(); }
       if (a === 'upload') Uploader.open();
       if (a === 'more') { X.limit += 300; this.renderContent(); }
+      if (a === 'fix-mime') { MimeFix.fix(this.visible().filter((it) => it._badMime)); return; }
       if (a === 'select-all') { this.visible().slice(0, X.limit).forEach((it) => { if (!it._isDrive) X.selected.add(it.id); }); this.render(); }
       if (a === 'sort') { const k = act.dataset.key; X.sort = { key: k, dir: X.sort.key === k ? -X.sort.dir : 1 }; this.renderContent(); }
       return;
@@ -2035,7 +2202,7 @@ const Explorer = {
       return;
     }
     if (isFolder(item)) this.openFolder(item);
-    else openMenu({ x: e.clientX, y: e.clientY }, Actions.menuFor(item), { align: 'start' });
+    else Preview.open(item);
   },
 
   render() {
@@ -2097,11 +2264,12 @@ const Explorer = {
       el.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-200 bg-brand-50/70 px-4 py-2.5 text-sm dark:border-brand-900 dark:bg-brand-950/40">
         <div class="flex items-center gap-2 text-brand-900 dark:text-brand-100">${ic(g.loading ? 'loader-circle' : 'search', `size-4 ${g.loading ? 'spin' : ''}`)}
           <span>${g.loading ? 'Mencari di seluruh Drive…' : `<b>${vis.length}</b> hasil${g.term ? ` untuk "<b>${esc(g.term)}</b>"` : ''} di seluruh Drive`}${range ? ` · ${esc(SIZE_FILTERS.find((s) => s.id === X.size).label)}` : ''}${g.items.length >= 600 ? ' · ditampilkan 600 teratas' : ''}</span></div>
-        <button data-clear-global class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-brand-700 hover:bg-brand-100 dark:text-brand-300 dark:hover:bg-brand-900/50">${ic('x', 'size-3.5')}Tutup pencarian</button></div>`;
+        <button data-clear-global class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-brand-700 hover:bg-brand-100 dark:text-brand-300 dark:hover:bg-brand-900/50">${ic('x', 'size-3.5')}Tutup pencarian</button></div>${g.loading ? '' : this.badMimeBanner(vis.filter((it) => it._badMime))}`;
       $('[data-clear-global]', el).onclick = () => { X.query = ''; $('#x-search').value = ''; this.clearGlobal(); };
       return;
     }
     if (X.loading || X.error) { el.innerHTML = ''; return; }
+    const bad = vis.filter((it) => it._badMime);
     const folders = vis.filter(isFolder).length;
     const total = vis.reduce((s, it) => s + (hasRealSize(it) ? Number(it.size) : 0), 0);
     el.innerHTML = `<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-zinc-400">
@@ -2110,7 +2278,15 @@ const Explorer = {
       ${total ? `<span>${fmtSize(total)}</span>` : ''}
       ${X.loadingMore ? `<span class="inline-flex items-center gap-1 text-brand-600 dark:text-brand-400">${ic('loader-circle', 'size-3.5 spin')}memuat lebih banyak…</span>` : ''}
       ${vis.length && !X.selected.size ? `<button data-act="select-all" class="ml-auto font-semibold text-brand-700 hover:underline dark:text-brand-400">Pilih semua</button>` : ''}
-    </div>`;
+    </div>${this.badMimeBanner(bad)}`;
+  },
+
+  badMimeBanner(bad) {
+    if (!bad.length) return '';
+    return `<div class="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
+      ${ic('triangle-alert', 'size-4 shrink-0')}
+      <span class="min-w-0 flex-1"><b>${bad.length} file</b> tersimpan dengan jenis tidak standar (biasanya dari WPS Office atau aplikasi HP), sehingga Google Drive tidak bisa mempratinjau atau membukanya.</span>
+      <button data-act="fix-mime" class="${C.btn} bg-amber-600 px-3 py-1.5 text-xs text-white hover:bg-amber-700">${ic('wrench', 'size-3.5')}Perbaiki ${bad.length} file</button></div>`;
   },
 
   skeleton() {
@@ -2164,25 +2340,38 @@ const Explorer = {
     el.innerHTML = (X.view === 'list' ? this.listHtml(shown) : this.gridHtml(shown)) + more;
   },
 
+  thumbUrl(it) {
+    if (!it.hasThumbnail || !it.thumbnailLink || it._isDrive) return '';
+    const cat = it._cat === 'shortcut' ? it._targetCat : it._cat;
+    if (cat === 'folder' || cat === 'audio' || cat === 'archive' || cat === 'other') return '';
+    return String(it.thumbnailLink).replace(/=s\d+$/, '=s400');
+  },
+
   gridHtml(items) {
     return `<div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">${items.map((it) => {
       const meta = itemMeta(it);
       const sel = X.selected.has(it.id);
       const folder = isFolder(it);
       const color = it._isDrive && it._color ? `style="color:${esc(it._color)}"` : '';
-      return `<div data-item="${esc(it.id)}" class="group relative flex cursor-pointer select-none flex-col rounded-2xl border bg-white p-3 transition dark:bg-zinc-900 ${sel ? 'border-brand-500 ring-2 ring-brand-500/25' : 'border-slate-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lg hover:shadow-slate-900/5 dark:border-zinc-800 dark:hover:border-zinc-700'}">
-        <div class="flex items-start justify-between">
-          ${it._isDrive ? '<span></span>' : `<span data-check class="grid size-6 place-items-center rounded-md transition ${sel ? '' : 'opacity-0 group-hover:opacity-100 max-sm:opacity-60'}"><input type="checkbox" tabindex="-1" class="pointer-events-none" ${sel ? 'checked' : ''} aria-label="Pilih"></span>`}
-          <button data-menu class="grid size-7 place-items-center rounded-lg text-slate-400 opacity-70 transition hover:bg-slate-100 hover:text-slate-700 group-hover:opacity-100 dark:hover:bg-zinc-800 dark:hover:text-zinc-100" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button>
+      const thumb = this.thumbUrl(it);
+      const cat = it._cat === 'shortcut' ? it._targetCat : it._cat;
+      const label = typeLabel(it);
+      const size = !folder && hasRealSize(it) ? fmtSize(it.size) : '';
+      return `<div data-item="${esc(it.id)}" class="group relative flex cursor-pointer select-none flex-col rounded-2xl border bg-white p-2.5 transition dark:bg-zinc-900 ${sel ? 'border-brand-500 ring-2 ring-brand-500/25' : 'border-slate-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lg hover:shadow-slate-900/5 dark:border-zinc-800 dark:hover:border-zinc-700'}">
+        <div class="relative mb-2.5 grid h-24 place-items-center overflow-hidden rounded-xl ${meta.bg}">
+          ${ic(meta.icon, `size-9 ${meta.color}`, color)}
+          ${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" class="absolute inset-0 size-full bg-white object-cover dark:bg-zinc-900" onerror="this.remove()">` : ''}
+          ${thumb && cat === 'video' ? `<span class="absolute grid size-9 place-items-center rounded-full bg-black/55 text-white">${ic('play', 'size-4')}</span>` : ''}
+          ${thumb ? `<span class="absolute bottom-1.5 left-1.5 grid size-6 place-items-center rounded-md bg-white/95 shadow-sm dark:bg-zinc-900/95">${ic(meta.icon, `size-3.5 ${meta.color}`)}</span>` : ''}
+          ${meta.shortcut ? `<span class="absolute bottom-1.5 right-1.5 grid size-5 place-items-center rounded-full border-2 border-white bg-sky-500 text-white dark:border-zinc-900">${ic('arrow-up-right', 'size-3')}</span>` : ''}
+          ${it._isDrive ? '' : `<span data-check class="absolute left-1.5 top-1.5 grid size-6 place-items-center rounded-md bg-white/90 transition dark:bg-zinc-900/90 ${sel ? '' : 'opacity-0 group-hover:opacity-100 max-sm:opacity-70'}"><input type="checkbox" tabindex="-1" class="pointer-events-none" ${sel ? 'checked' : ''} aria-label="Pilih"></span>`}
+          <button data-menu class="absolute right-1.5 top-1.5 grid size-7 place-items-center rounded-lg bg-white/90 text-slate-500 opacity-80 transition hover:text-slate-800 group-hover:opacity-100 dark:bg-zinc-900/90 dark:hover:text-zinc-100" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button>
         </div>
-        <div class="relative mx-auto mb-3 mt-1 grid size-14 place-items-center rounded-2xl ${meta.bg}">
-          ${ic(meta.icon, `size-7 ${meta.color}`, color)}
-          ${meta.shortcut ? `<span class="absolute -bottom-1 -right-1 grid size-5 place-items-center rounded-full border-2 border-white bg-sky-500 text-white dark:border-zinc-900">${ic('arrow-up-right', 'size-3')}</span>` : ''}
-        </div>
-        <div class="truncate text-[13px] font-semibold text-slate-800 dark:text-zinc-100" title="${esc(it.name)}">${esc(it.name)}</div>
-        <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
-          <span class="truncate">${it._isDrive ? 'Shared Drive' : folder ? 'Folder' : hasRealSize(it) ? fmtSize(it.size) : (isNative(it.mimeType) ? meta.label : '—')}</span>
-          <span class="shrink-0">${it.modifiedTime ? fmtDate(it.modifiedTime) : ''}</span>
+        <div class="truncate px-0.5 text-[13px] font-semibold text-slate-800 dark:text-zinc-100" title="${esc(it.name)}">${esc(it.name)}</div>
+        <div class="mt-1 flex items-center gap-1.5 px-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
+          <span class="${C.badge} max-w-[60%] truncate ${meta.bg} ${meta.color} px-1.5 py-0 font-bold">${esc(label)}</span>
+          ${it._badMime ? `<span title="Jenis file tidak standar — klik ⋮ lalu Perbaiki jenis file">${ic('triangle-alert', 'size-3.5 text-amber-500')}</span>` : ''}
+          <span class="ml-auto truncate">${size || (it.modifiedTime ? fmtDate(it.modifiedTime) : '')}</span>
         </div>
       </div>`;
     }).join('')}</div>`;
@@ -2197,7 +2386,8 @@ const Explorer = {
       <table class="w-full table-fixed text-sm">
         <thead class="border-b border-slate-100 bg-slate-50/80 text-left text-xs text-slate-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">
           <tr><th class="w-11 py-2.5 pl-4"></th><th class="py-2.5">${sortBtn('name', 'Nama')}</th>
-          <th class="hidden w-48 py-2.5 lg:table-cell">Pemilik</th><th class="hidden w-36 py-2.5 sm:table-cell">${sortBtn('modified', 'Diubah')}</th>
+          <th class="hidden w-32 py-2.5 md:table-cell">Jenis</th>
+          <th class="hidden w-44 py-2.5 xl:table-cell">Pemilik</th><th class="hidden w-32 py-2.5 sm:table-cell">${sortBtn('modified', 'Diubah')}</th>
           <th class="w-24 py-2.5 pr-2 text-right">${sortBtn('size', 'Ukuran', 'justify-end')}</th><th class="w-12"></th></tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${items.map((it) => {
@@ -2209,9 +2399,10 @@ const Explorer = {
             <td class="py-2 pr-2"><div class="flex min-w-0 items-center gap-3">
               <span class="relative grid size-8 shrink-0 place-items-center rounded-lg ${meta.bg}">${ic(meta.icon, `size-4 ${meta.color}`)}${meta.shortcut ? `<span class="absolute -bottom-1 -right-1 grid size-3.5 place-items-center rounded-full bg-sky-500 text-white">${ic('arrow-up-right', 'size-2.5')}</span>` : ''}</span>
               <span class="truncate font-medium text-slate-800 dark:text-zinc-100" title="${esc(it.name)}">${esc(it.name)}</span>
-              ${isNative(it.mimeType) && !isFolder(it) && it.mimeType !== SHORTCUT_MIME ? `<span class="${C.badge} hidden bg-slate-100 text-slate-500 md:inline-flex dark:bg-zinc-800 dark:text-zinc-400">Google</span>` : ''}
+              ${it._badMime ? `<span title="Jenis file tidak standar">${ic('triangle-alert', 'size-3.5 text-amber-500')}</span>` : ''}
             </div></td>
-            <td class="hidden truncate py-2 text-xs text-slate-500 lg:table-cell dark:text-zinc-400">${owner ? (owner.me ? 'Saya' : esc(owner.displayName || owner.emailAddress || '')) : (it.driveId || it._isDrive ? 'Shared Drive' : '—')}</td>
+            <td class="hidden py-2 md:table-cell"><span class="${C.badge} max-w-full truncate ${meta.bg} ${meta.color} font-bold">${esc(typeLabel(it))}</span></td>
+            <td class="hidden truncate py-2 text-xs text-slate-500 xl:table-cell dark:text-zinc-400">${owner ? (owner.me ? 'Saya' : esc(owner.displayName || owner.emailAddress || '')) : (it.driveId || it._isDrive ? 'Shared Drive' : '—')}</td>
             <td class="hidden py-2 text-xs text-slate-500 sm:table-cell dark:text-zinc-400">${it.modifiedTime ? fmtDate(it.modifiedTime) : '—'}</td>
             <td class="py-2 pr-2 text-right text-xs tabular-nums text-slate-500 dark:text-zinc-400">${isFolder(it) ? '—' : hasRealSize(it) ? fmtSize(it.size) : '—'}</td>
             <td class="py-2 pr-2 text-right"><button data-menu class="grid size-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-100" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button></td>
@@ -2242,6 +2433,7 @@ const Explorer = {
       <button data-b="tidy" class="${C.btnGhost} px-2.5 py-1.5" ${files.length ? '' : 'disabled'}>${ic('wand-sparkles', 'size-4')}<span class="hidden sm:inline">Rapikan Otomatis</span></button>
       <button data-b="shortcut" class="${C.btnGhost} px-2.5 py-1.5">${ic('link-2', 'size-4')}<span class="hidden sm:inline">Pintasan</span></button>
       <button data-b="download" class="${C.btnGhost} px-2.5 py-1.5" ${files.length ? '' : 'disabled'}>${ic('download', 'size-4')}<span class="hidden sm:inline">Unduh</span></button>
+      ${items.some((it) => it._badMime) ? `<button data-b="fixmime" class="${C.btnGhost} px-2.5 py-1.5 text-amber-700 dark:text-amber-300">${ic('wrench', 'size-4')}<span class="hidden sm:inline">Perbaiki Jenis</span></button>` : ''}
     </div>`;
     el.onclick = (e) => {
       const b = e.target.closest('[data-b]');
@@ -2253,6 +2445,7 @@ const Explorer = {
       if (act === 'tidy') Actions.autoTidy(sel.filter((it) => !isFolder(it)));
       if (act === 'shortcut') Actions.shortcut(sel);
       if (act === 'download') Downloader.downloadMany(sel.filter((it) => !isFolder(it)));
+      if (act === 'fixmime') MimeFix.fix(sel.filter((it) => it._badMime));
     };
   },
 
@@ -2309,6 +2502,8 @@ const Actions = {
     if (folder) items.push({ label: 'Buka folder', icon: 'folder-open', onClick: () => Explorer.openFolder(item) });
     if (item.webViewLink) items.push({ label: 'Buka di Google Drive', icon: 'external-link', onClick: () => window.open(item.webViewLink, '_blank', 'noopener') });
     if (!folder) {
+      items.unshift({ label: 'Pratinjau', icon: 'eye', hint: typeLabel(item), onClick: () => Preview.open(item) });
+      if (item._badMime) items.push({ label: 'Perbaiki jenis file', icon: 'wrench', iconClass: 'text-amber-500', hint: `→ ${item._ext.toUpperCase()}`, onClick: () => MimeFix.fix([item]) });
       const mime = item.mimeType === SHORTCUT_MIME ? (item.shortcutDetails && item.shortcutDetails.targetMimeType) : item.mimeType;
       if (EXPORT_FORMATS[mime]) {
         items.push({ header: 'Unduh sebagai' });
@@ -2546,7 +2741,7 @@ const Downloader = {
     try {
       if (item.mimeType === SHORTCUT_MIME) {
         const tid = item.shortcutDetails && item.shortcutDetails.targetId;
-        target = await Drive.get(tid, 'id,name,mimeType,size');
+        target = decorate(await Drive.get(tid, FILE_FIELDS));
       }
       if (target.mimeType === FOLDER_MIME) throw new Error('Folder tidak dapat diunduh langsung.');
       const native = isNative(target.mimeType);
@@ -2554,7 +2749,9 @@ const Downloader = {
         fmt = (EXPORT_FORMATS[target.mimeType] || [])[0];
         if (!fmt) throw new Error('Jenis file Google ini tidak mendukung ekspor. Buka di Google Drive.');
       }
-      const name = fmt ? exportName(target.name, fmt.ext) : target.name;
+      decorate(target);
+      const realExt = !fmt && !nameExt(target.name) && target._ext && !NATIVE_EXT[target.mimeType] ? `.${target._ext}` : '';
+      const name = fmt ? exportName(target.name, fmt.ext) : `${target.name}${realExt}`;
       const url = fmt
         ? `${DRIVE_API}/files/${encodeURIComponent(target.id)}/export?mimeType=${encodeURIComponent(fmt.mime)}`
         : `${DRIVE_API}/files/${encodeURIComponent(target.id)}?alt=media&supportsAllDrives=true`;
@@ -2734,6 +2931,157 @@ const FolderPicker = {
 };
 
 /* =====================================================================
+ *  12b. PRATINJAU FILE: gambar, video, audio, PDF, teks, Google Docs/Sheets/Slides, Office
+ * ===================================================================== */
+const Preview = {
+  m: null,
+  url: null,
+  ctrl: null,
+  tok: 0,
+  list: [],
+  idx: 0,
+  keyHandler: null,
+  LIMIT: { image: 40 * MB, pdf: 80 * MB, video: 250 * MB, audio: 150 * MB, text: 2 * MB },
+
+  open(item) {
+    this.list = Explorer.visible().filter((i) => !isFolder(i));
+    this.idx = this.list.findIndex((f) => f.id === item.id);
+    if (this.idx < 0) { this.list = [item]; this.idx = 0; }
+    if (!this.m || this.m.closed) {
+      this.m = openModal({
+        title: item.name, icon: 'eye', size: 'full', body: '', footer: '',
+        bodyClass: 'bg-slate-50 dark:bg-zinc-950',
+        onClose: () => this.cleanup(true)
+      });
+      this.keyHandler = (e) => {
+        if (!this.m || Modal.stack[Modal.stack.length - 1] !== this.m) return;
+        if (/input|textarea|select/i.test(document.activeElement.tagName)) return;
+        if (e.key === 'ArrowRight') this.step(1);
+        if (e.key === 'ArrowLeft') this.step(-1);
+      };
+      document.addEventListener('keydown', this.keyHandler);
+    }
+    this.show();
+  },
+
+  step(d) {
+    const n = this.idx + d;
+    if (n < 0 || n >= this.list.length) return;
+    this.idx = n;
+    this.show();
+  },
+
+  cleanup(final) {
+    this.tok++;
+    if (this.ctrl) { try { this.ctrl.abort(); } catch (e) { /* abaikan */ } this.ctrl = null; }
+    if (this.url) { URL.revokeObjectURL(this.url); this.url = null; }
+    if (final) {
+      document.removeEventListener('keydown', this.keyHandler);
+      this.m = null;
+    }
+  },
+
+  footer(item) {
+    const m = this.m;
+    const native = isNative(item.mimeType === SHORTCUT_MIME ? item._targetMime : item.mimeType);
+    const canExport = !native || !!EXPORT_FORMATS[item.mimeType === SHORTCUT_MIME ? item._targetMime : item.mimeType];
+    m.setFooter(`<div class="mr-auto flex items-center gap-1">${this.list.length > 1 ? `
+        <button data-prev class="${C.btnOutline} px-2.5" ${this.idx === 0 ? 'disabled' : ''} title="Sebelumnya (←)">${ic('chevron-left', 'size-4')}</button>
+        <button data-next class="${C.btnOutline} px-2.5" ${this.idx >= this.list.length - 1 ? 'disabled' : ''} title="Berikutnya (→)">${ic('chevron-right', 'size-4')}</button>
+        <span class="px-2 text-xs tabular-nums text-slate-500">${this.idx + 1}/${this.list.length}</span>` : ''}</div>
+      ${item._badMime ? `<button data-fix class="${C.btn} bg-amber-600 text-white hover:bg-amber-700">${ic('wrench', 'size-4')}Perbaiki jenis file</button>` : ''}
+      <button data-dl class="${C.btnOutline}" ${canExport ? '' : 'disabled'}>${ic('download', 'size-4')}${native ? 'Unduh PDF' : 'Unduh'}</button>
+      ${item.webViewLink ? `<button data-open class="${C.btnPrimary}">${ic('external-link', 'size-4')}<span class="hidden sm:inline">Buka di Google Drive</span><span class="sm:hidden">Buka</span></button>` : ''}`);
+    const f = m.foot;
+    const b = (sel, fn) => { const el = $(sel, f); if (el) el.onclick = fn; };
+    b('[data-prev]', () => this.step(-1));
+    b('[data-next]', () => this.step(1));
+    b('[data-dl]', () => Downloader.download(item));
+    b('[data-open]', () => window.open(item.webViewLink, '_blank', 'noopener'));
+    b('[data-fix]', async () => { await MimeFix.fix([item]); decorate(item); if (this.m && !item._badMime) this.show(); });
+  },
+
+  loading(meta, pct, label) {
+    this.m.setBody(`<div class="flex min-h-[55dvh] flex-col items-center justify-center gap-4 text-center">
+      <span class="grid size-16 place-items-center rounded-2xl ${meta.bg}">${ic(meta.icon, `size-8 ${meta.color}`)}</span>
+      <div class="w-64 max-w-full">${progressBar(pct, { active: true })}</div>
+      <p class="text-xs text-slate-500 dark:text-zinc-400">${esc(label)}</p></div>`);
+  },
+
+  driveFrame(fid, item, note = '') {
+    this.m.setBody(`<div class="space-y-2">
+      ${note ? `<p class="flex items-start gap-2 rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:bg-sky-500/10 dark:text-sky-300">${ic('info', 'size-4 shrink-0')}<span>${note}</span></p>` : ''}
+      <iframe src="https://drive.google.com/file/d/${encodeURIComponent(fid)}/preview?authuser=${encodeURIComponent(Auth.active || '')}" class="h-[70dvh] w-full rounded-lg border-0 bg-white" allow="autoplay; fullscreen" allowfullscreen title="Pratinjau Google Drive"></iframe>
+      <p class="text-center text-[11px] text-slate-500 dark:text-zinc-400">Pratinjau dari Google Drive — browser perlu login ke <b>${esc(Auth.active || '')}</b>. Jika kosong atau meminta login, klik <b>Buka di Google Drive</b>.${item._badMime ? ' File ini berjenis tidak standar; klik <b>Perbaiki jenis file</b> agar Google Drive bisa mempratinjaunya.' : ''}</p></div>`);
+  },
+
+  async show() {
+    this.cleanup(false);
+    const tok = this.tok;
+    const item = decorate(this.list[this.idx]);
+    const meta = itemMeta(item);
+    this.m.setTitle(item.name, `${esc(typeLabel(item))}${hasRealSize(item) ? ` · ${fmtSize(item.size)}` : ''}${item.modifiedTime ? ` · diubah ${fmtDate(item.modifiedTime)}` : ''}`);
+    this.footer(item);
+    const kind = previewKind(item);
+    const fid = item.mimeType === SHORTCUT_MIME && item.shortcutDetails ? item.shortcutDetails.targetId : item.id;
+    const size = hasRealSize(item) ? Number(item.size) : 0;
+    const pdfOk = navigator.pdfViewerEnabled !== false;
+    if (kind === 'drive') return this.driveFrame(fid, item);
+    if (this.LIMIT[kind] && size > this.LIMIT[kind]) return this.driveFrame(fid, item, `File berukuran ${fmtSize(size)}, jadi ditampilkan lewat pratinjau Google Drive.`);
+    if ((kind === 'pdf' || kind === 'gexport') && !pdfOk) return this.driveFrame(fid, item, 'Browser ini tidak bisa menampilkan PDF di dalam halaman.');
+    this.ctrl = new AbortController();
+    const signal = this.ctrl.signal;
+    try {
+      let blob;
+      if (kind === 'gexport') {
+        this.loading(meta, 60, 'Menyiapkan pratinjau…');
+        const res = await gfetch(`${DRIVE_API}/files/${encodeURIComponent(fid)}/export?mimeType=application%2Fpdf`, {}, { signal });
+        blob = new Blob([await res.blob()], { type: 'application/pdf' });
+      } else {
+        this.loading(meta, 0, `Memuat ${typeLabel(item)}…`);
+        const res = await gfetch(`${DRIVE_API}/files/${encodeURIComponent(fid)}?alt=media&supportsAllDrives=true`, {}, { signal });
+        const raw = await readWithProgress(res, size, (loaded) => {
+          if (tok === this.tok) this.loading(meta, size ? (loaded / size) * 100 : 50, `Memuat ${typeLabel(item)}… ${fmtSize(loaded)}${size ? ` dari ${fmtSize(size)}` : ''}`);
+        });
+        blob = new Blob([raw], { type: MIME_BY_EXT[item._ext] || raw.type || 'application/octet-stream' });
+      }
+      if (tok !== this.tok) return;
+      if (kind === 'text') {
+        const text = await blob.text();
+        if (tok !== this.tok) return;
+        this.m.setBody(`<pre class="max-h-[72dvh] overflow-auto whitespace-pre-wrap rounded-lg bg-white p-4 font-mono text-xs leading-relaxed text-slate-800 dark:bg-zinc-900 dark:text-zinc-100">${esc(text)}</pre>`);
+        return;
+      }
+      this.url = URL.createObjectURL(blob);
+      const u = this.url;
+      if (kind === 'image') {
+        this.m.setBody(`<div class="grid min-h-[55dvh] place-items-center"><img src="${u}" alt="${esc(item.name)}" class="max-h-[72dvh] max-w-full rounded-lg object-contain shadow-sm"></div>`);
+        $('img', this.m.body).addEventListener('error', () => { if (tok === this.tok) this.driveFrame(fid, item, 'Format gambar ini tidak bisa ditampilkan langsung oleh browser.'); });
+      } else if (kind === 'video') {
+        this.m.setBody(`<div class="grid min-h-[55dvh] place-items-center"><video src="${u}" controls playsinline autoplay class="max-h-[72dvh] w-full rounded-lg bg-black"></video></div>`);
+        $('video', this.m.body).addEventListener('error', () => { if (tok === this.tok) this.driveFrame(fid, item, 'Format video ini tidak bisa diputar langsung oleh browser, jadi ditampilkan lewat Google Drive.'); });
+      } else if (kind === 'audio') {
+        this.m.setBody(`<div class="flex min-h-[45dvh] flex-col items-center justify-center gap-5 text-center">
+          <span class="grid size-24 place-items-center rounded-3xl ${meta.bg}">${ic(meta.icon, `size-12 ${meta.color}`)}</span>
+          <div class="max-w-full truncate text-sm font-semibold">${esc(item.name)}</div>
+          <audio src="${u}" controls autoplay class="w-full max-w-xl"></audio></div>`);
+        $('audio', this.m.body).addEventListener('error', () => { if (tok === this.tok) this.driveFrame(fid, item, 'Format audio ini tidak bisa diputar langsung oleh browser.'); });
+      } else {
+        this.m.setBody(`<iframe src="${u}" class="h-[72dvh] w-full rounded-lg border-0 bg-white" title="Pratinjau PDF"></iframe>`);
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (tok !== this.tok) return;
+      this.m.setBody(`<div class="flex min-h-[45dvh] flex-col items-center justify-center gap-3 text-center">
+        <span class="grid size-14 place-items-center rounded-2xl bg-rose-50 text-rose-500 dark:bg-rose-500/10">${ic('circle-alert', 'size-7')}</span>
+        <p class="max-w-md text-sm text-slate-600 dark:text-zinc-300">Pratinjau gagal dimuat: ${esc(e.message)}</p>
+        <button data-gdrive class="${C.btnOutline}">${ic('eye', 'size-4')}Coba pratinjau Google Drive</button></div>`);
+      $('[data-gdrive]', this.m.body).onclick = () => this.driveFrame(fid, item);
+    }
+  }
+};
+
+/* =====================================================================
  *  13. UPLOAD LANGSUNG KE DRIVE API v3 (multipart ≤ 5 MB, resumable > 5 MB)
  * ===================================================================== */
 function xhrSend({ method, url, headers = {}, body = null, onProgress = null }) {
@@ -2760,22 +3108,23 @@ function xhrError(xhr) {
   return new ApiError(humanizeDriveError(xhr.status, reason, msg), { status: xhr.status, reason });
 }
 
-async function uploadMultipart(file, meta, onProgress) {
+async function uploadMultipart(file, meta, onProgress, { fileId = '' } = {}) {
+  const contentType = meta.mimeType || 'application/octet-stream';
   const boundary = `dtp_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
   const body = new Blob([
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`,
-    `--${boundary}\r\nContent-Type: ${file.type || 'application/octet-stream'}\r\n\r\n`,
+    `--${boundary}\r\nContent-Type: ${contentType}\r\n\r\n`,
     file,
     `\r\n--${boundary}--`
   ]);
-  const url = `${UPLOAD_API}/files?uploadType=multipart&supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`;
+  const url = `${UPLOAD_API}/files${fileId ? `/${encodeURIComponent(fileId)}` : ''}?uploadType=multipart&supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`;
   let renewed = false;
   for (let attempt = 0; attempt < 5; attempt++) {
     if (!Auth.isValid()) { await Auth.awaitRenewal('expired'); renewed = true; }
     let xhr;
     try {
       xhr = await xhrSend({
-        method: 'POST', url, body,
+        method: fileId ? 'PATCH' : 'POST', url, body,
         headers: { Authorization: `Bearer ${Auth.token()}`, 'Content-Type': `multipart/related; boundary=${boundary}` },
         onProgress: (l) => onProgress(Math.min(l, file.size), file.size)
       });
@@ -2791,13 +3140,14 @@ async function uploadMultipart(file, meta, onProgress) {
   throw new ApiError('Upload gagal setelah beberapa percobaan.', { status: 0 });
 }
 
-async function uploadResumable(file, meta, onProgress) {
+async function uploadResumable(file, meta, onProgress, { fileId = '' } = {}) {
+  const contentType = meta.mimeType || 'application/octet-stream';
   const initSession = async () => {
-    const res = await gfetch(`${UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`, {
-      method: 'POST',
+    const res = await gfetch(`${UPLOAD_API}/files${fileId ? `/${encodeURIComponent(fileId)}` : ''}?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent(FILE_FIELDS)}`, {
+      method: fileId ? 'PATCH' : 'POST',
       headers: {
         'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': file.type || 'application/octet-stream',
+        'X-Upload-Content-Type': contentType,
         'X-Upload-Content-Length': String(file.size)
       },
       body: JSON.stringify(meta)
@@ -2812,7 +3162,7 @@ async function uploadResumable(file, meta, onProgress) {
     if (!Auth.isValid()) await Auth.awaitRenewal('expired');
     let xhr = null;
     try {
-      const headers = { Authorization: `Bearer ${Auth.token()}`, 'Content-Type': file.type || 'application/octet-stream' };
+      const headers = { Authorization: `Bearer ${Auth.token()}`, 'Content-Type': contentType };
       if (offset > 0) headers['Content-Range'] = `bytes ${offset}-${file.size - 1}/${file.size}`;
       xhr = await xhrSend({ method: 'PUT', url: session, headers, body: offset > 0 ? file.slice(offset) : file, onProgress: (l) => onProgress(Math.min(offset + l, file.size), file.size) });
     } catch (e) { xhr = null; }
@@ -2834,8 +3184,9 @@ async function uploadResumable(file, meta, onProgress) {
   throw new ApiError('Upload gagal setelah beberapa percobaan. Periksa koneksi Anda.', { status: 0 });
 }
 
-function uploadFile(file, meta, onProgress) {
-  return file.size <= MULTIPART_LIMIT ? uploadMultipart(file, meta, onProgress) : uploadResumable(file, meta, onProgress);
+/** Upload baru (POST) atau revisi baru untuk file yang sudah ada (opts.fileId → PATCH). */
+function uploadFile(file, meta, onProgress, opts = {}) {
+  return file.size <= MULTIPART_LIMIT ? uploadMultipart(file, meta, onProgress, opts) : uploadResumable(file, meta, onProgress, opts);
 }
 
 async function pool(items, limit, worker) {
@@ -2845,6 +3196,115 @@ async function pool(items, limit, worker) {
   });
   await Promise.all(runners);
 }
+
+/* =====================================================================
+ *  13b. PERBAIKI JENIS FILE (MIME tidak standar → MIME baku)
+ *  File dari WPS Office / aplikasi HP sering tersimpan dengan MIME seperti
+ *  application/wps-office.docx atau application/octet-stream sehingga Google
+ *  Drive tidak bisa mempratinjau/membukanya. Perbaikan = unggah ulang isi yang
+ *  SAMA sebagai revisi baru dengan MIME baku (ID, nama, lokasi, dan berbagi tetap).
+ * ===================================================================== */
+const MimeFix = {
+  MAX_BYTES: 300 * MB,
+
+  async fix(items) {
+    if (Busy.active) { toast(`Tunggu proses "${Busy.label}" selesai terlebih dahulu.`, 'warning'); return; }
+    const all = items.map(decorate).filter((it) => it._badMime);
+    const editable = all.filter((it) => !(it.capabilities && it.capabilities.canEdit === false));
+    const work = editable.filter((it) => !(hasRealSize(it) && Number(it.size) > this.MAX_BYTES));
+    const noEdit = all.length - editable.length;
+    const tooBig = editable.length - work.length;
+    if (!work.length) {
+      toast(all.length ? 'File ini tidak bisa diperbaiki dari akun ini (bukan pemilik/editor, atau lebih dari 300 MB).' : 'Tidak ada file berjenis tidak standar.', 'info');
+      return;
+    }
+    const sample = work.slice(0, 6).map((it) => `<li class="flex items-center gap-2"><span class="min-w-0 flex-1 truncate">${esc(it.name)}</span><code class="shrink-0 rounded bg-slate-100 px-1 text-[11px] text-slate-500 dark:bg-zinc-800">${esc(it.mimeType || '(kosong)')}</code>${ic('arrow-right', 'size-3 shrink-0 text-slate-400')}<b class="shrink-0">${esc(it._ext.toUpperCase())}</b></li>`).join('');
+    const ok = await confirmDialog({
+      title: `Perbaiki jenis ${work.length} file?`,
+      icon: 'wrench',
+      confirmText: `Perbaiki ${work.length} file`,
+      message: `<p>Jenis file akan diubah ke format baku agar Google Drive bisa <b>mempratinjau dan membukanya</b> (Word, PDF, PowerPoint, gambar, audio, video).</p>
+        <ul class="mt-3 space-y-1 text-xs">${sample}${work.length > 6 ? `<li class="text-slate-500">+${work.length - 6} file lainnya</li>` : ''}</ul>
+        <p class="mt-3 text-xs">Isi, nama, lokasi, dan berbagi file <b>tidak berubah</b>. Drive menyimpan versi lama di menu <i>Kelola versi</i>.</p>
+        ${noEdit ? `<p class="mt-2 text-xs text-amber-600">${noEdit} file dilewati karena Anda bukan pemilik/editor.</p>` : ''}
+        ${tooBig ? `<p class="mt-2 text-xs text-amber-600">${tooBig} file &gt; 300 MB dilewati; perbaiki dengan mengunggah ulang dari komputer.</p>` : ''}`
+    });
+    if (!ok) return;
+    Busy.begin('Perbaiki jenis file');
+    const t = toast(`Memperbaiki 0/${work.length} file…`, 'loading', { progress: 0 });
+    const errors = [];
+    const results = await runChunked(work, (it) => this.fixOne(it), {
+      chunkSize: 3, pauseMs: 300,
+      onProgress: (d, n, it, res) => {
+        if (!res.ok) errors.push(`${it.name}: ${res.error.message}`);
+        t.update(`Memperbaiki ${d}/${n} file…`, 'loading', { progress: (d / n) * 100 });
+      }
+    });
+    Busy.end();
+    const okCount = results.filter((r) => r && r.ok).length;
+    Explorer.render();
+    t.update(errors.length ? `${okCount} file diperbaiki, ${errors.length} gagal (${errors[0]}).` : `${okCount} file diperbaiki. Google Drive kini mengenali jenisnya.`, errors.length ? 'warning' : 'success');
+  },
+
+  async fixOne(it) {
+    const want = MIME_BY_EXT[it._ext];
+    if (!want) throw new Error('Jenis file tidak dikenal.');
+    const res = await gfetch(`${DRIVE_API}/files/${encodeURIComponent(it.id)}?alt=media&supportsAllDrives=true`);
+    const raw = await res.blob();
+    const blob = new Blob([raw], { type: want });
+    const updated = await uploadFile(blob, { mimeType: want }, () => {}, { fileId: it.id });
+    if (updated && updated.mimeType && updated.mimeType.toLowerCase() !== want.toLowerCase()) {
+      throw new Error(`Google Drive tetap menyimpan jenis ${updated.mimeType}.`);
+    }
+    Explorer.patchItem(it.id, { mimeType: (updated && updated.mimeType) || want });
+    return updated;
+  },
+
+  /** Memindai seluruh My Drive untuk file berjenis tidak standar, lalu menawarkan perbaikan. */
+  async scanDrive() {
+    if (Busy.active) { toast(`Tunggu proses "${Busy.label}" selesai terlebih dahulu.`, 'warning'); return; }
+    const m = openModal({
+      title: 'Perbaiki Jenis File',
+      subtitle: `Memindai My Drive <b>${esc(Auth.active)}</b>`,
+      icon: 'wrench',
+      size: 'lg',
+      dismissible: false,
+      body: `<div class="flex flex-col items-center gap-3 py-8 text-sm text-slate-500">${ic('loader-circle', 'size-6 spin text-brand-600')}<span data-msg>Mencari file dengan jenis tidak standar…</span></div>`
+    });
+    try {
+      const found = new Map();
+      for (let i = 0; i < BAD_MIMES.length; i += 10) {
+        const group = BAD_MIMES.slice(i, i + 10);
+        const files = await Drive.listAll({ q: `'me' in owners and trashed = false and (${group.map((x) => `mimeType = '${x}'`).join(' or ')})`, corpora: 'user' }, { max: 3000 });
+        files.map(decorate).filter((f) => f._badMime).forEach((f) => found.set(f.id, f));
+        const msg = $('[data-msg]', m.el);
+        if (msg) msg.textContent = `Memeriksa… ${found.size} file perlu diperbaiki`;
+      }
+      const list = [...found.values()].sort((a, b) => a.name.localeCompare(b.name, 'id', { numeric: true }));
+      m.setDismissible(true);
+      if (!list.length) {
+        m.setTitle('Semua jenis file sudah benar');
+        m.setBody(Explorer.emptyState('badge-check', 'Tidak ada yang perlu diperbaiki', 'Semua dokumen, gambar, audio, dan video di My Drive sudah memakai jenis file standar.'));
+        m.setFooter(`<button data-close class="${C.btnPrimary}">Tutup</button>`);
+        $('[data-close]', m.foot).onclick = () => m.close();
+        return;
+      }
+      m.setTitle(`${list.length} file perlu diperbaiki`, 'Google Drive tidak bisa mempratinjau file-file ini karena jenisnya tidak standar.');
+      m.setBody(`<div class="overflow-hidden rounded-xl border border-slate-200 dark:border-zinc-800"><table class="w-full text-sm"><thead class="bg-slate-50 text-left text-xs text-slate-500 dark:bg-zinc-950"><tr><th class="p-2.5">Nama file</th><th class="hidden p-2.5 sm:table-cell">Jenis tersimpan</th><th class="p-2.5">Menjadi</th></tr></thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${list.slice(0, 300).map((f) => { const meta = itemMeta(f); return `<tr><td class="p-2.5"><div class="flex min-w-0 items-center gap-2">${ic(meta.icon, `size-4 shrink-0 ${meta.color}`)}<span class="truncate">${esc(f.name)}</span></div></td><td class="hidden p-2.5 sm:table-cell"><code class="text-[11px] text-slate-500">${esc(f.mimeType || '(kosong)')}</code></td><td class="p-2.5"><span class="${C.badge} ${meta.bg} ${meta.color} font-bold">${esc(f._ext.toUpperCase())}</span></td></tr>`; }).join('')}</tbody></table></div>
+        ${list.length > 300 ? `<p class="mt-2 text-xs text-slate-500">+${list.length - 300} file lainnya ikut diperbaiki.</p>` : ''}`);
+      m.setFooter(`<button data-close class="${C.btnGhost}">Batal</button><button data-fix class="${C.btnPrimary}">${ic('wrench', 'size-4')}Perbaiki ${list.length} file</button>`);
+      $('[data-close]', m.foot).onclick = () => m.close();
+      $('[data-fix]', m.foot).onclick = () => { m.close(); this.fix(list); };
+    } catch (e) {
+      m.setDismissible(true);
+      m.setTitle('Pemindaian gagal');
+      m.setBody(`<p class="text-sm text-rose-600">${esc(e.message)}</p>`);
+      m.setFooter(`<button data-close class="${C.btnPrimary}">Tutup</button>`);
+      $('[data-close]', m.foot).onclick = () => m.close();
+    }
+  }
+};
 
 const Uploader = {
   modal: null,
@@ -2965,7 +3425,8 @@ const Uploader = {
     this.entries.forEach((e) => {
       if (e.status === 'done') return;
       e.finalName = this.rename ? tidyFileName(e.file.name, now) : e.file.name;
-      e.cls = this.mode === 'auto' ? classifyFile({ name: e.file.name, mimeType: e.file.type || '' }) : null;
+      e.mime = uploadMimeFor(e.file);
+      e.cls = this.mode === 'auto' ? classifyFile({ name: e.file.name, mimeType: e.mime }) : null;
       e.destLabel = this.mode === 'auto'
         ? (e.cls ? `My Drive › ${classLabel(e.cls, now).replace(/ \/ /g, ' › ')}` : `${this.dest.path} (tidak cocok aturan)`)
         : this.dest.path;
@@ -2973,7 +3434,9 @@ const Uploader = {
   },
 
   rowHtml(e) {
-    const meta = TYPE_META[mimeCategory(e.file.type, fileExt(e.file.name, e.file.type))] || TYPE_META.other;
+    const mime = e.mime || uploadMimeFor(e.file);
+    const meta = TYPE_META[mimeCategory(mime, fileExt(e.file.name, mime))] || TYPE_META.other;
+    const label = fileExt(e.file.name, mime).toUpperCase() || meta.label;
     const pct = e.file.size ? (e.loaded / e.file.size) * 100 : (e.status === 'done' ? 100 : 0);
     const statusIcon = {
       ready: `<button data-remove="${e.id}" class="${C.btnIcon} size-8" title="Hapus dari daftar">${ic('x', 'size-4')}</button>`,
@@ -2988,7 +3451,7 @@ const Uploader = {
     return `<div class="flex items-center gap-3 rounded-xl border border-slate-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
       <span class="grid size-10 shrink-0 place-items-center rounded-xl ${meta.bg}">${ic(meta.icon, `size-5 ${meta.color}`)}</span>
       <div class="min-w-0 flex-1">
-        <div class="flex items-center gap-2"><span class="truncate text-sm font-semibold" title="${esc(e.finalName)}">${esc(e.finalName)}</span><span class="shrink-0 text-[11px] text-slate-400">${fmtSize(e.file.size)}</span></div>
+        <div class="flex items-center gap-2"><span class="truncate text-sm font-semibold" title="${esc(e.finalName)}">${esc(e.finalName)}</span><span class="${C.badge} shrink-0 ${meta.bg} ${meta.color} px-1.5 py-0 font-bold">${esc(label)}</span><span class="shrink-0 text-[11px] text-slate-400">${fmtSize(e.file.size)}</span></div>
         ${e.finalName !== e.file.name ? `<div class="truncate text-[11px] text-slate-400 line-through">${esc(e.file.name)}</div>` : ''}
         <div class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">${ic('folder', 'size-3.5 text-amber-500')}<span class="truncate">${esc(e.destLabel)}</span>${via}</div>
         ${e.status === 'uploading' || e.status === 'done' ? `<div class="mt-1.5">${progressBar(e.status === 'done' ? 100 : pct, { active: e.status === 'uploading', h: 'h-1.5', color: e.status === 'done' ? 'bg-emerald-500' : 'bg-brand-500' })}</div>` : ''}
@@ -3076,7 +3539,8 @@ const Uploader = {
         e.status = 'uploading';
         this.renderRow(e);
         const meta = { name: e.finalName, parents: [parent] };
-        if (e.file.type) meta.mimeType = e.file.type;
+        const mime = uploadMimeFor(e.file);
+        if (mime) meta.mimeType = mime;
         const result = await uploadFile(e.file, meta, (loaded) => {
           e.loaded = loaded;
           if (Date.now() - lastPaint > 120) { lastPaint = Date.now(); this.renderRow(e); this.renderFooter(); }
@@ -4660,6 +5124,7 @@ const NAV = [
   { header: 'Alat' },
   { id: 'quick', label: 'Rapikan Langsung', icon: 'zap', action: () => Organizer.quick() },
   { id: 'organize', label: 'Rapikan + Pratinjau', icon: 'wand-sparkles', action: () => Organizer.open() },
+  { id: 'fixtypes', label: 'Perbaiki Jenis File', icon: 'wrench', action: () => MimeFix.scanDrive() },
   { id: 'rules', label: 'Aturan & Kategori', icon: 'list-filter' },
   { id: 'logs', label: 'Log & Undo', icon: 'history' },
   { id: 'settings', label: 'Pengaturan', icon: 'settings' }
