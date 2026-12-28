@@ -8876,6 +8876,49 @@ const MAIL_LABELS = [
 ];
 const ATT_FIELDS = 'id,threadId,payload(filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size)))))';
 
+
+/**
+ * Mengenali galat Google API secara tepat (bukan menebak dari kata "disabled"):
+ *  noScope → izin belum diberikan · apiOff → API belum aktif di project milik Client ID ·
+ *  denied  → akun/organisasi menolak (mis. admin belajar.id mematikan Gmail/Google Foto).
+ * Pesan asli Google disimpan di e.raw, tautan aktivasi di e.enableUrl.
+ */
+function classifyApiError(e, { api, service, connect }) {
+  if (!e || e.code) return e;
+  const g = (e.details && e.details.error) || {};
+  const raw = String(g.message || e.message || '');
+  const reasons = (g.details || []).map((d) => d && d.reason).filter(Boolean).join(' ');
+  const sig = `${e.reason || ''} ${g.status || ''} ${reasons} ${raw}`;
+  e.raw = raw;
+  e.api = api;
+  if (e.status === 403 && /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient authentication scopes|insufficientPermissions|Insufficient Permission/i.test(sig)) {
+    e.code = 'noScope';
+    e.message = `Izin ${api} belum diberikan untuk akun ini. Klik "${connect}".`;
+  } else if (e.status === 403 && /SERVICE_DISABLED|accessNotConfigured|has not been used in project/i.test(sig)) {
+    const url = (raw.match(/https:\/\/console\.(?:developers|cloud)\.google\.com\/[^\s)"']+/) || [])[0];
+    const proj = (raw.match(/project (\d{5,})/) || [])[1] || (String(Cfg.get().clientId || '').match(/^(\d{5,})-/) || [])[1] || '';
+    e.code = 'apiOff';
+    e.project = proj;
+    e.enableUrl = url || `https://console.cloud.google.com/apis/library/${service}${proj ? `?project=${proj}` : ''}`;
+    e.message = `${api} belum aktif di project Google Cloud${proj ? ` nomor ${proj}` : ''} — yaitu project tempat Client ID aplikasi ini dibuat. Jika sudah Anda aktifkan, kemungkinan di project lain, atau masih menunggu 2–5 menit.`;
+  } else if (e.status === 403) {
+    e.code = 'denied';
+    e.message = `Google menolak akses ${api} untuk akun ${Auth.active}. Pada akun sekolah/kantor (mis. belajar.id), admin sering mematikan layanan ini untuk aplikasi pihak ketiga — coba dengan akun Gmail pribadi.`;
+  }
+  return e;
+}
+/** Kotak galat: pesan, tombol aktivasi API (project yang tepat), coba lagi, dan pesan asli Google. */
+function apiErrorHtml(err, { retry = true } = {}) {
+  if (!err) return '';
+  const e = typeof err === 'string' ? { message: err } : err;
+  return `<div class="mx-auto mt-4 max-w-xl rounded-xl bg-rose-50 p-3.5 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">
+    <div class="flex gap-2">${ic('circle-alert', 'mt-0.5 size-4 shrink-0')}<div>${esc(e.message)}</div></div>
+    ${e.code === 'apiOff' ? `<ol class="mt-2 list-decimal space-y-0.5 pl-9 text-xs"><li>Klik <b>Buka halaman aktivasi</b> — halaman ini langsung membuka project yang benar${e.project ? ` (nomor ${esc(e.project)})` : ''}.</li><li>Pastikan nama project di kiri atas sama, lalu klik <b>Enable</b> / <b>Aktifkan</b>.</li><li>Tunggu 2–5 menit, lalu klik <b>Coba lagi</b>.</li></ol>` : ''}
+    <div class="mt-2.5 flex flex-wrap gap-2 pl-6">${e.enableUrl ? `<a href="${esc(e.enableUrl)}" target="_blank" rel="noopener" class="${C.btnPrimary} px-3 py-1.5 text-xs">${ic('external-link', 'size-3.5')}Buka halaman aktivasi</a>` : ''}
+      ${retry ? `<button data-apiretry class="${C.btnOutline} px-3 py-1.5 text-xs">${ic('refresh-cw', 'size-3.5')}Coba lagi</button>` : ''}</div>
+    ${e.raw && e.raw !== e.message ? `<details class="mt-2 pl-6 text-xs opacity-80"><summary class="cursor-pointer font-semibold">Pesan asli dari Google</summary><div class="mt-1 break-words font-mono">${esc(e.raw)}</div></details>` : ''}</div>`;
+}
+
 const Gmail = {
   async req(path, { method = 'GET', query = {}, body, email = Auth.active } = {}) {
     const url = new URL(GMAIL_API + path);
@@ -8886,10 +8929,7 @@ const Gmail = {
       const t = await r.text();
       return t ? JSON.parse(t) : null;
     } catch (e) {
-      const msg = String((e.details && e.details.error && e.details.error.message) || e.message || '');
-      if (e.status === 403 && /scope|insufficient/i.test(`${e.reason} ${msg}`)) { e.code = 'noScope'; e.message = 'Izin Gmail belum diberikan untuk akun ini. Klik "Hubungkan Gmail".'; }
-      else if (e.status === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(`${e.reason} ${msg}`)) { e.code = 'apiOff'; e.message = 'Gmail API belum diaktifkan di project Google Cloud Anda. Buka console.cloud.google.com → APIs & Services → Library → Gmail API → Enable.'; }
-      throw e;
+      throw classifyApiError(e, { api: 'Gmail API', service: 'gmail.googleapis.com', connect: 'Hubungkan Gmail' });
     }
   },
   header(m, name) { const h = ((m.payload && m.payload.headers) || []).find((x) => x.name.toLowerCase() === name.toLowerCase()); return h ? h.value : ''; },
@@ -8957,7 +8997,7 @@ const MailView = {
       <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-rose-50 text-rose-600 dark:bg-rose-500/10 dark:text-rose-300">${ic('mail', 'size-7')}</div>
       <h2 class="mt-3 text-lg font-bold">Hubungkan Gmail ${esc(Auth.active)}</h2>
       <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-zinc-400">DriveTidy Pro meminta izin <b>baca &amp; kelola email</b> (gmail.modify) untuk menampilkan pesan &amp; lampiran, lalu mengarsipkan atau membuangnya ke Sampah. Email tidak pernah dikirim atau disimpan di luar akun Anda.</p>
-      ${st.err ? `<div class="mx-auto mt-4 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.err)}</div>` : ''}
+      ${apiErrorHtml(st.err, { retry: st.phase === 'error' })}
       <button data-mconnect class="${C.btnPrimary} mt-5">${ic('plug', 'size-4')}Hubungkan Gmail</button>
       <details class="mx-auto mt-5 max-w-md text-left text-xs text-slate-500 dark:text-zinc-400"><summary class="cursor-pointer font-semibold">Gagal / muncul error? Cek pengaturan Google Cloud</summary>
         <ol class="mt-2 list-decimal space-y-1 pl-5"><li>console.cloud.google.com → <b>APIs &amp; Services → Library</b> → cari <b>Gmail API</b> → <b>Enable</b>.</li>
@@ -8985,7 +9025,7 @@ const MailView = {
 
   listHtml() {
     const st = this.st;
-    if (st.err) return `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(st.err)}</div>`;
+    if (st.err) return apiErrorHtml(st.err);
     if (st.loading && !st.list.length) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-2 size-6 spin text-brand-500')}Memuat pesan…</div>`;
     if (!st.list.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('mail-check', 'mx-auto mb-2 size-8 text-emerald-500')}Tidak ada pesan untuk filter ini. Bersih!</div>`;
     const allOn = st.list.every((m) => st.sel.has(m.id));
@@ -9014,7 +9054,7 @@ const MailView = {
     const st = this.st;
     const a = st.att;
     if (!a || (a.loading && !a.items.length)) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-2 size-6 spin text-brand-500')}Mengumpulkan lampiran…${a && a.scanned ? ` ${fmtNum(a.scanned)} email diperiksa` : ''}</div>`;
-    if (a.err) return `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(a.err)}</div>`;
+    if (a.err) return apiErrorHtml(a.err);
     if (!a.items.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('paperclip', 'mx-auto mb-2 size-8 text-slate-300')}Tidak ada lampiran pada filter ini.</div>`;
     const total = a.items.reduce((s, x) => s + x.size, 0);
     const selN = a.items.filter((x) => a.sel.has(x.key));
@@ -9076,7 +9116,7 @@ const MailView = {
     } catch (e) {
       st.loading = false;
       st.phase = e.code === 'noScope' ? 'connect' : 'error';
-      st.err = e.message;
+      st.err = e;
       if (Views.current === 'mail') this.render();
     }
   },
@@ -9087,7 +9127,7 @@ const MailView = {
       await Auth.grant(GMAIL_SCOPE, Auth.active);
       this.reset();
       this.render();
-    } catch (e) { st.err = e.message; st.phase = 'connect'; this.render(); }
+    } catch (e) { st.err = e; st.phase = 'connect'; this.render(); }
   },
 
   async fetchMeta(ids) {
@@ -9118,7 +9158,7 @@ const MailView = {
       metas.forEach((m) => st.msgById.set(m.id, m));
       st.next = r.nextPageToken || null;
       st.est = Number(r.resultSizeEstimate) || st.list.length;
-    } catch (e) { if (token === st.token) st.err = e.message; }
+    } catch (e) { if (token === st.token) st.err = e; }
     if (token !== st.token) return;
     st.loading = false;
     if (Views.current === 'mail') this.render();
@@ -9156,7 +9196,7 @@ const MailView = {
       a.scanned += ids.length;
       a.next = r.nextPageToken || '';
       a.items.sort((x, y) => y.size - x.size);
-    } catch (e) { a.err = e.message; }
+    } catch (e) { a.err = e; }
     a.loading = false;
     if (Views.current === 'mail') this.render();
   },
@@ -9196,6 +9236,7 @@ const MailView = {
     if (c) c.onclick = () => this.connect();
     const rf = $('[data-mrefresh]', el);
     if (rf) rf.onclick = () => { this.reset(); this.render(); };
+    $$('[data-apiretry]', el).forEach((b) => { b.onclick = () => { this.reset(); this.render(); }; });
     if (st.phase !== 'ready') return;
     $$('[data-mfilter]', el).forEach((b) => { b.onclick = () => { st.filter = b.dataset.mfilter; this.refreshTab(); }; });
     $('[data-msearch]', el).onsubmit = (e) => { e.preventDefault(); st.search = new FormData(e.target).get('q') || ''; this.refreshTab(); };
@@ -9371,10 +9412,7 @@ const Photos = {
       const t = await r.text();
       return t ? JSON.parse(t) : null;
     } catch (e) {
-      const msg = String((e.details && e.details.error && e.details.error.message) || e.message || '');
-      if (e.status === 403 && /scope|insufficient/i.test(`${e.reason} ${msg}`)) { e.code = 'noScope'; e.message = 'Izin Google Foto belum diberikan. Klik "Hubungkan Google Foto".'; }
-      else if (e.status === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(`${e.reason} ${msg}`)) { e.code = 'apiOff'; e.message = 'Google Photos Picker API belum diaktifkan. Buka console.cloud.google.com → Library → "Google Photos Picker API" → Enable.'; }
-      throw e;
+      throw classifyApiError(e, { api: 'Google Photos Picker API', service: 'photospicker.googleapis.com', connect: 'Hubungkan Google Foto' });
     }
   },
   secs(d) { return Math.max(1, parseFloat(String(d || '5s')) || 5); },
@@ -9412,7 +9450,7 @@ const PhotosView = {
       <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-fuchsia-50 text-fuchsia-600 dark:bg-fuchsia-500/10 dark:text-fuchsia-300">${ic('images', 'size-7')}</div>
       <h2 class="mt-3 text-lg font-bold">Hubungkan Google Foto</h2>
       <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-zinc-400">Izin yang diminta hanya <b>membaca foto/video yang Anda pilih sendiri</b> di jendela Google Foto (Picker API). DriveTidy tidak dapat melihat foto lain di galeri Anda.</p>
-      ${st.err ? `<div class="mx-auto mt-4 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.err)}</div>` : ''}
+      ${apiErrorHtml(st.err, { retry: false })}
       <button data-pconnect class="${C.btnPrimary} mt-5">${ic('plug', 'size-4')}Hubungkan Google Foto</button>
       <details class="mx-auto mt-5 max-w-md text-left text-xs text-slate-500 dark:text-zinc-400"><summary class="cursor-pointer font-semibold">Gagal / muncul error? Cek pengaturan Google Cloud</summary>
         <ol class="mt-2 list-decimal space-y-1 pl-5"><li>console.cloud.google.com → <b>APIs &amp; Services → Library</b> → cari <b>Google Photos Picker API</b> → <b>Enable</b>.</li>
@@ -9431,8 +9469,8 @@ const PhotosView = {
       return `${steps}${res}<div class="${C.card} mt-4 p-10 text-center">
         <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-fuchsia-50 text-fuchsia-600 dark:bg-fuchsia-500/10 dark:text-fuchsia-300">${ic(st.waiting ? 'loader-circle' : 'images', `size-7 ${st.waiting ? 'spin' : ''}`)}</div>
         <p class="mt-3 text-sm text-slate-600 dark:text-zinc-300">${st.waiting ? 'Menunggu Anda memilih foto di jendela Google Foto… Klik <b>Selesai</b> di sana bila sudah.' : 'Belum ada foto yang dipilih.'}</p>
-        ${st.err ? `<div class="mx-auto mt-3 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(st.err)}</div>` : ''}
-        <div class="mt-4 flex justify-center gap-2"><button data-ppick class="${C.btnPrimary}">${ic('image-plus', 'size-4')}${st.waiting ? 'Buka Ulang Jendela Google Foto' : 'Pilih dari Google Foto'}</button>${st.waiting ? `<button data-pcancel class="${C.btnGhost}">Batal</button>` : ''}</div>
+        ${apiErrorHtml(st.err, { retry: false })}
+        <div class="mt-4 flex justify-center gap-2"><button data-ppick class="${C.btnPrimary}">${ic('image-plus', 'size-4')}${st.waiting ? 'Buka Ulang Jendela Google Foto' : st.err && st.err.code ? 'Coba Lagi — Pilih dari Google Foto' : 'Pilih dari Google Foto'}</button>${st.waiting ? `<button data-pcancel class="${C.btnGhost}">Batal</button>` : ''}</div>
         <p class="mt-3 text-xs text-slate-500">Maksimal 2.000 item per pilihan. Bisa diulang beberapa kali.</p></div>`;
     }
     const sel = st.items.filter((m) => st.sel.has(m.id));
@@ -9473,7 +9511,7 @@ const PhotosView = {
   bind(el) {
     const st = this.st;
     const c = $('[data-pconnect]', el);
-    if (c) c.onclick = async () => { try { await Auth.grant(PHOTOS_SCOPE, Auth.active); this.reset(); } catch (e) { st.err = e.message; } this.render(); };
+    if (c) c.onclick = async () => { try { await Auth.grant(PHOTOS_SCOPE, Auth.active); this.reset(); } catch (e) { st.err = e; } this.render(); };
     const pk = $$('[data-ppick]', el);
     pk.forEach((b) => { b.onclick = () => this.pick(); });
     const cn = $('[data-pcancel]', el);
@@ -9507,7 +9545,7 @@ const PhotosView = {
     } catch (e) {
       if (win) win.close();
       if (e.code === 'noScope') st.phase = 'connect';
-      st.err = e.message;
+      st.err = e;
       st.waiting = false;
       this.render();
     }
@@ -9521,7 +9559,7 @@ const PhotosView = {
     while (st.waiting && st.session && st.session.id === sessionId) {
       await sleep(Photos.secs(s.pollingConfig && s.pollingConfig.pollInterval) * 1000);
       if (!st.waiting || !st.session || st.session.id !== sessionId) return;
-      try { s = await Photos.req(`/sessions/${encodeURIComponent(sessionId)}`); } catch (e) { st.err = e.message; st.waiting = false; this.render(); return; }
+      try { s = await Photos.req(`/sessions/${encodeURIComponent(sessionId)}`); } catch (e) { st.err = e; st.waiting = false; this.render(); return; }
       if (s.mediaItemsSet) break;
       if (Date.now() - t0 > limit) { st.err = 'Waktu memilih foto habis. Klik "Pilih dari Google Foto" lagi.'; st.waiting = false; st.session = null; this.render(); return; }
     }
@@ -9538,7 +9576,7 @@ const PhotosView = {
       got.forEach((m) => { m._at = Date.now(); if (!known.has(m.id)) { st.items.push(m); st.sel.add(m.id); } });
       st.items.sort((a, b) => String(b.createTime).localeCompare(String(a.createTime)));
       toast(`${got.length} item dipilih dari Google Foto.`, 'success');
-    } catch (e) { st.err = e.message; }
+    } catch (e) { st.err = e; }
     Photos.req(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
     st.waiting = false;
     st.session = null;
