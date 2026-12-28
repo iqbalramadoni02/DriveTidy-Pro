@@ -130,13 +130,16 @@ const APP_CONFIG = {
   GAS_WEBAPP_URL: 'https://script.google.com/macros/s/AKfycbxa6FNeRnPcuVL4i0VW2UauYshFLyDn-XtfwNCXgJQiYytmkS6zVTnZYoCh4tHkOyfz/exec'
 };
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const SCOPES = [
   DRIVE_SCOPE,
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile'
 ];
+/** Izin Gmail diminta terpisah (hanya saat fitur Bersihkan Gmail dipakai). */
+const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.modify';
+const GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -245,6 +248,37 @@ function fmtSize(bytes) {
   let i = 0;
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
   return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1).replace('.', ',')} ${units[i]}`;
+}
+
+/**
+ * Rincian penyimpanan SEBENARNYA satu akun (dari Drive API about.storageQuota):
+ * usage = total akun (Drive + Gmail + Google Foto), usageInDrive termasuk Sampah Drive.
+ * limit kosong = akun organisasi/sekolah dengan kuota bersama (pooled) atau tanpa batas.
+ */
+function quotaParts(q) {
+  if (!q) return null;
+  const usage = Number(q.usage) || 0;
+  const inDrive = Number(q.usageInDrive) || 0;
+  const trash = Number(q.usageInDriveTrash) || 0;
+  const limit = Number(q.limit) || 0;
+  const drive = Math.max(0, inDrive - trash);
+  const other = Math.max(0, usage - inDrive);
+  return { usage, limit, drive, trash, other, free: limit ? Math.max(0, limit - usage) : null, pct: limit ? (usage / limit) * 100 : 0, pooled: !limit };
+}
+const STORAGE_PARTS = [
+  { key: 'drive', label: 'File Drive', color: 'var(--viz-1)' },
+  { key: 'trash', label: 'Sampah Drive', color: 'var(--viz-5)' },
+  { key: 'other', label: 'Gmail & Google Foto', color: 'var(--viz-2)' }
+];
+/** Batang tersegmen + legenda angka. compact = untuk kartu kecil. */
+function storageBreakdownHtml(q, { compact = false } = {}) {
+  const p = quotaParts(q);
+  if (!p) return '';
+  const base = p.limit || p.usage || 1;
+  const segs = STORAGE_PARTS.filter((s) => p[s.key] > 0).map((s) => `<div data-tip="${esc(`<b>${s.label}</b><br>${fmtSize(p[s.key])}`)}" class="h-full border-r-2 border-white last:border-r-0 dark:border-zinc-900" style="width:${Math.max(0.6, (p[s.key] / base) * 100)}%;background:${s.color}"></div>`).join('');
+  const legend = STORAGE_PARTS.map((s) => `<span class="inline-flex items-center gap-1.5"><span class="inline-block size-2.5 rounded-sm" style="background:${s.color}"></span>${s.label} <b class="tabular-nums text-slate-700 dark:text-zinc-200">${fmtSize(p[s.key])}</b></span>`).join('');
+  return `<div class="flex ${compact ? 'h-1.5' : 'h-2.5'} overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">${segs}</div>
+    <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-zinc-400">${compact ? legend.replace(/Gmail &amp; Google Foto|Gmail & Google Foto/, 'Gmail & Foto') : legend}${p.pooled ? '<span class="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">Kuota bersama organisasi (tanpa batas per akun)</span>' : `<span>Sisa <b class="tabular-nums text-slate-700 dark:text-zinc-200">${fmtSize(p.free)}</b></span>`}</div>`;
 }
 const DATE_FMT = new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
 const DATETIME_FMT = new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -575,6 +609,17 @@ const Auth = {
     try { p = this.request({ prompt: '', hint: email }); } catch (e) { return Promise.reject(e); }
     return p.then((resp) => this.completeLogin(resp));
   },
+  /** Minta izin tambahan (Gmail / Google Foto) untuk akun ini — WAJIB dari handler klik. */
+  grant(scope, email = this.active) {
+    let p;
+    try { p = this.request({ prompt: 'consent', hint: email, extraScope: scope }); } catch (e) { return Promise.reject(e); }
+    return p.then(async (resp) => {
+      const got = await this.completeLogin(resp);
+      if (got !== email) throw new Error(`Anda memilih akun ${got}. Pilih akun ${email} untuk memberi izin.`);
+      if (!this.hasScope(email, scope)) throw new Error('Izin belum dicentang. Ulangi lalu centang kotak izin yang diminta di layar Google.');
+      return email;
+    });
+  },
   msLeft(email = this.active) { const s = this.sessions[email]; return s ? s.expiresAt - Date.now() : 0; },
   isValid(email = this.active) { const s = this.sessions[email]; return !!(s && s.token && s.expiresAt - Date.now() > 20000); },
   gisReady() { return !!(window.google && google.accounts && google.accounts.oauth2); },
@@ -588,26 +633,30 @@ const Auth = {
     return true;
   },
 
-  ensureClient() {
+  ensureClient(extraScope = '') {
     const { clientId } = Cfg.get();
     if (!clientId) throw new Error('Client ID OAuth belum diatur. Klik ikon gear "Konfigurasi API" terlebih dahulu.');
     if (!this.gisReady()) throw new Error('Google Sign-In belum siap. Periksa koneksi internet lalu coba lagi.');
-    if (!this.client || this.clientFor !== clientId) {
-      this.client = google.accounts.oauth2.initTokenClient({
+    const scope = [...SCOPES, ...(extraScope ? [extraScope] : [])].join(' ');
+    const key = `${clientId}|${scope}`;
+    this.clients = this.clients || {};
+    if (!this.clients[key]) {
+      this.clients[key] = google.accounts.oauth2.initTokenClient({
         client_id: clientId,
-        scope: SCOPES.join(' '),
+        scope,
         include_granted_scopes: true,
         callback: (resp) => this._onToken(resp),
         error_callback: (err) => this._onError(err)
       });
-      this.clientFor = clientId;
     }
-    return this.client;
+    return this.clients[key];
   },
+  /** true bila token akun ini sudah mencakup scope tsb (mis. Gmail). */
+  hasScope(email, scope) { const s = this.sessions[email]; return !!(s && String(s.scope || '').split(/\s+/).includes(scope)); },
 
   /** WAJIB dipanggil langsung di dalam handler klik (user gesture) agar popup tidak diblokir. */
-  request({ prompt = 'select_account', hint = '' } = {}) {
-    const client = this.ensureClient();
+  request({ prompt = 'select_account', hint = '', extraScope = '' } = {}) {
+    const client = this.ensureClient(extraScope);
     if (this.pending) { this.pending.reject(new Error('Permintaan login sebelumnya dibatalkan.')); this.pending = null; }
     return new Promise((resolve, reject) => {
       this.pending = { resolve, reject };
@@ -728,7 +777,9 @@ function humanizeDriveError(status, reason, message) {
     rateLimitExceeded: 'Terlalu banyak permintaan ke Google Drive. Coba lagi sebentar lagi.',
     userRateLimitExceeded: 'Batas kecepatan akun tercapai. Tunggu sebentar lalu coba lagi.',
     dailyLimitExceeded: 'Kuota harian Drive API habis. Coba lagi besok.',
-    accessNotConfigured: 'Google Drive API belum diaktifkan di project Google Cloud Anda.',
+    accessNotConfigured: 'API ini belum diaktifkan di project Google Cloud Anda (Drive API / Gmail API → Enable).',
+    SERVICE_DISABLED: 'API ini belum diaktifkan di project Google Cloud Anda (Gmail API → Enable).',
+    ACCESS_TOKEN_SCOPE_INSUFFICIENT: 'Izin belum diberikan untuk fitur ini. Klik "Hubungkan Gmail" lalu centang izin Gmail.',
     invalidSharingRequest: 'Permintaan berbagi ditolak Google (periksa alamat email atau kebijakan berbagi organisasi).',
     sharingRateLimitExceeded: 'Terlalu banyak permintaan berbagi. Coba lagi beberapa menit lagi.',
     cannotShareTeamDriveTopFolderWithAnyoneOrDomains: 'Shared Drive tidak dapat dibagikan ke publik/domain.',
@@ -987,8 +1038,8 @@ const ACTION_GROUP = {
   FILE_MOVED: 'tidy', SHORTCUT_CREATED: 'tidy',
   FILE_RENAMED: 'rename', FOLDER_RENAMED: 'rename',
   FOLDER_CREATED: 'folder', DRIVE_CREATED: 'folder', DRIVE_RENAMED: 'folder', DRIVE_DELETED: 'folder',
-  FILE_UPLOADED: 'upload', LIST_EXPORTED: 'upload', FILE_TRANSFERRED: 'upload',
-  FILE_TRASHED: 'clean', FILE_RESTORED: 'clean', FILE_DELETED: 'clean', TRASH_EMPTIED: 'clean',
+  FILE_UPLOADED: 'upload', LIST_EXPORTED: 'upload', FILE_TRANSFERRED: 'upload', PHOTOS_IMPORTED: 'upload',
+  FILE_TRASHED: 'clean', FILE_RESTORED: 'clean', FILE_DELETED: 'clean', TRASH_EMPTIED: 'clean', MAIL_CLEANED: 'clean',
   PERMISSION_REMOVED: 'share', MEMBER_ADDED: 'share', MEMBER_REMOVED: 'share'
 };
 
@@ -2300,6 +2351,7 @@ const Explorer = {
     if (token !== X.token) return;
     X.loading = false;
     X.loadingMore = false;
+    if (!X.error) FolderSize.autoFor(X.scope);
     this.render();
   },
 
@@ -2316,7 +2368,7 @@ const Explorer = {
       if (fa !== fb) return fa - fb;
       let r = 0;
       if (key === 'modified') r = String(a.modifiedTime || '').localeCompare(String(b.modifiedTime || ''));
-      else if (key === 'size') r = (Number(a.size) || 0) - (Number(b.size) || 0);
+      else if (key === 'size') { const sz = (x) => (isFolder(x) ? ((FolderSize.get(x.id) || {}).size || 0) : Number(x.size) || 0); r = sz(a) - sz(b); }
       else r = coll.compare(a.name || '', b.name || '');
       return r * dir;
     });
@@ -2444,7 +2496,7 @@ const Explorer = {
             <button type="submit" id="x-search-go" class="hidden rounded-lg bg-brand-600 p-2 text-white hover:bg-brand-700" title="Cari di seluruh Drive">${ic('arrow-right', 'size-4')}</button>
           </form>
           <div class="flex items-center gap-2">
-            <button id="x-upload" class="${C.btnPrimary}">${ic('cloud-upload', 'size-4')}<span>Upload File</span></button>
+            <button id="x-upload" class="${C.btnPrimary}" title="Upload file atau folder (bisa banyak sekaligus)">${ic('cloud-upload', 'size-4')}<span>Upload</span></button>
             <button id="x-newfolder" class="${C.btnOutline}" title="Folder baru">${ic('folder-plus', 'size-4')}<span class="hidden lg:inline">Folder Baru</span></button>
             <button id="x-quick" class="${C.btn} bg-gradient-to-r from-brand-600 to-teal-500 text-white shadow-sm hover:from-brand-700 hover:to-teal-600" title="Rapikan Drive langsung — 1 klik, tanpa pratinjau">${ic('zap', 'size-4')}<span class="hidden md:inline">Rapikan Langsung</span></button>
             <button id="x-organize" class="${C.btnOutline}" title="Rapikan Drive dengan pratinjau sebelum diterapkan">${ic('wand-sparkles', 'size-4')}<span class="hidden xl:inline">Rapikan + Pratinjau</span></button>
@@ -2559,6 +2611,8 @@ const Explorer = {
       if (a === 'fix-mime') { MimeFix.fix(this.visible().filter((it) => it._badMime)); return; }
       if (a === 'select-all') { this.visible().slice(0, X.limit).forEach((it) => { if (!it._isDrive) X.selected.add(it.id); }); this.render(); }
       if (a === 'sort') { const k = act.dataset.key; X.sort = { key: k, dir: X.sort.key === k ? -X.sort.dir : 1 }; this.renderContent(); }
+      if (a === 'fsize') { e.stopPropagation(); FolderSize.compute(X.lookup.get(act.dataset.id)); }
+      if (a === 'fsize-all') FolderSize.computeVisible(this.visible());
       return;
     }
     const row = e.target.closest('[data-item]');
@@ -2649,11 +2703,17 @@ const Explorer = {
     if (X.loading || X.error) { el.innerHTML = ''; return; }
     const bad = vis.filter((it) => it._badMime);
     const folders = vis.filter(isFolder).length;
-    const total = vis.reduce((s, it) => s + (hasRealSize(it) ? Number(it.size) : 0), 0);
+    const fileTotal = vis.reduce((s, it) => s + (!isFolder(it) && hasRealSize(it) ? Number(it.size) : 0), 0);
+    const fl = vis.filter((it) => isFolder(it) && it.mimeType !== SHORTCUT_MIME);
+    const known = fl.map((it) => FolderSize.get(it.id)).filter(Boolean);
+    const total = fileTotal + known.reduce((s, x) => s + x.size, 0);
+    const unknown = fl.length - known.length;
+    const busy = fl.some((it) => FolderSize.isPending(it.id)) || (X.scope === 'my_drive' && Analysis.running);
     el.innerHTML = `<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-zinc-400">
       <span><b class="text-slate-700 dark:text-zinc-200">${vis.length}</b> item${filtered ? ` dari ${X.items.length}` : ''}</span>
       <span>${folders} folder · ${vis.length - folders} file</span>
-      ${total ? `<span>${fmtSize(total)}</span>` : ''}
+      ${total ? `<span data-tip="${esc(`File di sini: ${fmtSize(fileTotal)}<br>Isi folder: ${fmtSize(total - fileTotal)}${unknown ? `<br>${unknown} folder belum dihitung` : ''}`)}">Total <b class="text-slate-700 dark:text-zinc-200">${fmtSize(total)}</b>${unknown ? '+' : ''}</span>` : ''}
+      ${busy ? `<span class="inline-flex items-center gap-1 text-brand-600 dark:text-brand-400">${ic('loader-circle', 'size-3.5 spin')}menghitung ukuran folder…</span>` : unknown ? `<button data-act="fsize-all" class="inline-flex items-center gap-1 font-semibold text-brand-700 hover:underline dark:text-brand-400">${ic('calculator', 'size-3.5')}Hitung ukuran ${unknown} folder</button>` : ''}
       ${X.loadingMore ? `<span class="inline-flex items-center gap-1 text-brand-600 dark:text-brand-400">${ic('loader-circle', 'size-3.5 spin')}memuat lebih banyak…</span>` : ''}
       ${vis.length && !X.selected.size ? `<button data-act="select-all" class="ml-auto font-semibold text-brand-700 hover:underline dark:text-brand-400">Pilih semua</button>` : ''}
     </div>${this.badMimeBanner(bad)}`;
@@ -2734,7 +2794,8 @@ const Explorer = {
       const thumb = this.thumbUrl(it);
       const cat = it._cat === 'shortcut' ? it._targetCat : it._cat;
       const label = typeLabel(it);
-      const size = !folder && hasRealSize(it) ? fmtSize(it.size) : '';
+      const fs = folder && !it._isDrive ? FolderSize.get(it.id) : (it._isDrive ? FolderSize.get(it.id) : null);
+      const size = !folder && hasRealSize(it) ? fmtSize(it.size) : fs ? `${fmtSize(fs.size)} · ${fmtNum(fs.files)} file` : '';
       return `<div data-item="${esc(it.id)}" class="group relative flex cursor-pointer select-none flex-col rounded-2xl border bg-white p-2.5 transition dark:bg-zinc-900 ${sel ? 'border-brand-500 ring-2 ring-brand-500/25' : 'border-slate-200 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-lg hover:shadow-slate-900/5 dark:border-zinc-800 dark:hover:border-zinc-700'}">
         <div class="relative mb-2.5 grid h-24 place-items-center overflow-hidden rounded-xl ${meta.bg}">
           ${ic(meta.icon, `size-9 ${meta.color}`, color)}
@@ -2766,7 +2827,7 @@ const Explorer = {
           <tr><th class="w-11 py-2.5 pl-4"></th><th class="py-2.5">${sortBtn('name', 'Nama')}</th>
           <th class="hidden w-32 py-2.5 md:table-cell">Jenis</th>
           <th class="hidden w-44 py-2.5 xl:table-cell">Pemilik</th><th class="hidden w-32 py-2.5 sm:table-cell">${sortBtn('modified', 'Diubah')}</th>
-          <th class="w-24 py-2.5 pr-2 text-right">${sortBtn('size', 'Ukuran', 'justify-end')}</th><th class="w-12"></th></tr>
+          <th class="w-28 py-2.5 pr-2 text-right">${sortBtn('size', 'Ukuran', 'justify-end')}</th><th class="w-12"></th></tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${items.map((it) => {
           const meta = itemMeta(it);
@@ -2782,7 +2843,7 @@ const Explorer = {
             <td class="hidden py-2 md:table-cell"><span class="${C.badge} max-w-full truncate ${meta.bg} ${meta.color} font-bold">${esc(typeLabel(it))}</span></td>
             <td class="hidden truncate py-2 text-xs text-slate-500 xl:table-cell dark:text-zinc-400">${owner ? (owner.me ? 'Saya' : esc(owner.displayName || owner.emailAddress || '')) : (it.driveId || it._isDrive ? 'Shared Drive' : '—')}</td>
             <td class="hidden py-2 text-xs text-slate-500 sm:table-cell dark:text-zinc-400">${it.modifiedTime ? fmtDate(it.modifiedTime) : '—'}</td>
-            <td class="py-2 pr-2 text-right text-xs tabular-nums text-slate-500 dark:text-zinc-400">${isFolder(it) ? '—' : hasRealSize(it) ? fmtSize(it.size) : '—'}</td>
+            <td class="py-2 pr-2 text-right text-xs tabular-nums text-slate-500 dark:text-zinc-400">${isFolder(it) ? FolderSize.cellHtml(it) : hasRealSize(it) ? fmtSize(it.size) : '—'}</td>
             <td class="py-2 pr-2 text-right"><button data-menu class="grid size-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-100" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button></td>
           </tr>`;
         }).join('')}</tbody>
@@ -2806,12 +2867,12 @@ const Explorer = {
     el.className = 'pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 lg:pl-72';
     el.innerHTML = `<div class="anim-in pointer-events-auto flex w-full max-w-2xl flex-wrap items-center gap-1.5 rounded-2xl border border-brand-200 bg-white/95 px-2.5 py-2 shadow-2xl shadow-brand-900/15 backdrop-blur dark:border-brand-900 dark:bg-zinc-900/95">
       <button data-b="clear" class="${C.btnIcon} size-8" title="Batal pilih">${ic('x', 'size-4')}</button>
-      <span class="mr-auto text-sm font-semibold"><b class="text-brand-700 dark:text-brand-300">${ids.length}</b> item dipilih</span>
+      <span class="mr-auto text-sm font-semibold"><b class="text-brand-700 dark:text-brand-300">${ids.length}</b> item dipilih${(() => { const t = items.reduce((a, it) => a + (isFolder(it) ? ((FolderSize.get(it.id) || {}).size || 0) : Number(it.size) || 0), 0); return t ? ` <span class="font-normal text-slate-500">· ${fmtSize(t)}</span>` : ''; })()}</span>
       <button data-b="move" class="${C.btnGhost} px-2.5 py-1.5">${ic('folder-input', 'size-4')}<span class="hidden sm:inline">Pindahkan</span></button>
       <button data-b="tidy" class="${C.btnGhost} px-2.5 py-1.5" ${files.length ? '' : 'disabled'}>${ic('wand-sparkles', 'size-4')}<span class="hidden sm:inline">Rapikan Otomatis</span></button>
       <button data-b="shortcut" class="${C.btnGhost} px-2.5 py-1.5">${ic('link-2', 'size-4')}<span class="hidden sm:inline">Pintasan</span></button>
       <button data-b="download" class="${C.btnGhost} px-2.5 py-1.5" ${files.length ? '' : 'disabled'}>${ic('download', 'size-4')}<span class="hidden sm:inline">Unduh</span></button>
-      ${Auth.validEmails().length > 1 ? `<button data-b="transfer" class="${C.btnGhost} px-2.5 py-1.5" title="Salin / pindahkan ke Drive akun lain">${ic('arrow-left-right', 'size-4')}<span class="hidden sm:inline">Drive lain</span></button>` : ''}
+      <button data-b="transfer" class="${C.btnGhost} px-2.5 py-1.5" title="Salin / pindahkan ke Drive akun lain">${ic('arrow-left-right', 'size-4')}<span class="hidden sm:inline">Drive lain</span></button>
       <button data-b="star" class="${C.btnGhost} px-2.5 py-1.5" title="Beri / hapus bintang">${ic('star', 'size-4')}</button>
       <button data-b="trash" class="${C.btnGhost} px-2.5 py-1.5 text-rose-600 dark:text-rose-400" title="Pindahkan ke Sampah">${ic('trash-2', 'size-4')}<span class="hidden sm:inline">Sampah</span></button>
       ${items.some((it) => it._badMime) ? `<button data-b="fixmime" class="${C.btnGhost} px-2.5 py-1.5 text-amber-700 dark:text-amber-300">${ic('wrench', 'size-4')}<span class="hidden sm:inline">Perbaiki Jenis</span></button>` : ''}
@@ -2907,7 +2968,7 @@ const Actions = {
       items.push({ label: 'Buat pintasan di…', icon: 'link-2', onClick: () => this.shortcut([item]) });
       if (X.global) items.push({ label: 'Buka lokasi file', icon: 'map-pin', onClick: () => Explorer.openLocation(item) });
       if (item.webViewLink) items.push({ label: 'Salin tautan', icon: 'copy', onClick: () => copyText(item.webViewLink) });
-      if (Auth.validEmails().length > 1) items.push({ label: 'Salin / pindah ke Drive lain…', icon: 'arrow-left-right', onClick: () => TransferUI.open([item], { from: Auth.active, fromLabel: currentLocationLabel() }) });
+      items.push({ label: 'Salin / pindah ke Drive lain…', icon: 'arrow-left-right', onClick: () => TransferUI.open([item], { from: Auth.active, fromLabel: currentLocationLabel() }) });
       items.push({ label: item.starred ? 'Hapus bintang' : 'Beri bintang', icon: 'star', iconClass: item.starred ? 'text-amber-500' : '', onClick: () => this.star([item], !item.starred) });
       const canTrash = !(item.capabilities && item.capabilities.canTrash === false);
       items.push({ divider: true });
@@ -3728,6 +3789,34 @@ const MimeFix = {
   }
 };
 
+
+/** Membaca isi drop: file biasa + seluruh isi folder (rekursif). Hasil: [{file, rel}] + daftar folder. */
+async function readDropped(dt) {
+  const items = Array.from((dt && dt.items) || []);
+  const entries = items.map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+  if (!entries.length || !entries.some((e) => e.isDirectory)) return { files: Array.from((dt && dt.files) || []).map((file) => ({ file, rel: '' })), dirs: [] };
+  const files = [];
+  const dirs = [];
+  const readAll = (reader) => new Promise((resolve) => {
+    const out = [];
+    const next = () => reader.readEntries((batch) => { if (!batch.length) resolve(out); else { out.push(...batch); next(); } }, () => resolve(out));
+    next();
+  });
+  const walk = async (entry, rel) => {
+    if (files.length > 20000) return;
+    if (entry.isFile) {
+      const file = await new Promise((res) => entry.file(res, () => res(null)));
+      if (file) files.push({ file, rel });
+    } else if (entry.isDirectory) {
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      dirs.push(path);
+      for (const child of await readAll(entry.createReader())) await walk(child, path);
+    }
+  };
+  for (const e of entries) await walk(e, '');
+  return { files, dirs };
+}
+
 const Uploader = {
   modal: null,
   entries: [],
@@ -3740,6 +3829,7 @@ const Uploader = {
   open(initialFiles = null) {
     if (this.modal) { if (initialFiles) this.addFiles(initialFiles); return; }
     this.entries = [];
+    this.dirs = new Set();
     this.mode = 'auto';
     this.rename = false;
     this.running = false;
@@ -3749,7 +3839,7 @@ const Uploader = {
       ? { id: cur.id, name: cur.name, path: currentLocationLabel() }
       : { id: X.rootId, name: 'My Drive', path: 'My Drive' };
     this.modal = openModal({
-      title: 'Upload File',
+      title: 'Upload File & Folder',
       subtitle: `Unggah langsung ke Google Drive <b>${esc(Auth.active)}</b>`,
       icon: 'cloud-upload',
       size: 'xl',
@@ -3767,10 +3857,15 @@ const Uploader = {
       <div class="min-w-0 space-y-3">
         <label data-drop class="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center transition hover:border-brand-400 hover:bg-brand-50/50 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:border-brand-600 dark:hover:bg-brand-950/30">
           <span class="grid size-12 place-items-center rounded-2xl bg-white text-brand-600 shadow-sm dark:bg-zinc-900 dark:text-brand-400">${ic('cloud-upload', 'size-6')}</span>
-          <span class="text-sm font-bold text-slate-800 dark:text-zinc-100">Tarik &amp; lepas file di sini</span>
-          <span class="text-xs text-slate-500 dark:text-zinc-400">atau <span class="font-semibold text-brand-700 underline dark:text-brand-400">pilih dari perangkat</span> — bisa banyak file sekaligus</span>
+          <span class="text-sm font-bold text-slate-800 dark:text-zinc-100">Tarik &amp; lepas file atau folder di sini</span>
+          <span class="text-xs text-slate-500 dark:text-zinc-400">atau <span class="font-semibold text-brand-700 underline dark:text-brand-400">pilih file</span> — bisa banyak file &amp; banyak folder sekaligus</span>
           <input data-input type="file" multiple class="sr-only">
         </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="${C.btnOutline} cursor-pointer">${ic('folder-up', 'size-4')}Pilih Folder<input data-dirinput type="file" multiple webkitdirectory directory class="sr-only"></label>
+          <span class="text-xs text-slate-500 dark:text-zinc-400">Klik berulang untuk menambah beberapa folder. Struktur subfolder dibuat sama persis di Drive.</span>
+        </div>
+        <div data-summary></div>
         <div data-list class="space-y-2"></div>
       </div>
       <aside class="space-y-4">
@@ -3808,9 +3903,19 @@ const Uploader = {
     const input = $('[data-input]', el);
     const drop = $('[data-drop]', el);
     input.addEventListener('change', () => { this.addFiles(input.files); input.value = ''; });
+    const dirInput = $('[data-dirinput]', el);
+    dirInput.addEventListener('change', () => {
+      const list = Array.from(dirInput.files || []).map((file) => ({ file, rel: String(file.webkitRelativePath || '').split('/').slice(0, -1).join('/') }));
+      this.addFiles(list);
+      dirInput.value = '';
+    });
     ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('dropzone-active'); }));
     ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('dropzone-active'); }));
-    drop.addEventListener('drop', (e) => { if (e.dataTransfer && e.dataTransfer.files) this.addFiles(e.dataTransfer.files); });
+    drop.addEventListener('drop', async (e) => {
+      if (!e.dataTransfer) return;
+      const t = toast('Membaca isi folder…', 'loading');
+      try { const r = await readDropped(e.dataTransfer); this.addFiles(r.files, r.dirs); } finally { t.close(); }
+    });
     $$('input[name="up-mode"]', el).forEach((r) => r.addEventListener('change', () => { this.mode = r.value; this.analyze(); this.renderAll(); }));
     $('[data-rename]', el).addEventListener('change', (e) => { this.rename = e.target.checked; this.analyze(); this.renderAll(); });
     $('[data-pick]', el).onclick = async (e) => {
@@ -3831,16 +3936,28 @@ const Uploader = {
     });
   },
 
-  addFiles(fileList) {
+  /** list: FileList / File[] / [{file, rel}] — rel = jalur folder relatif ("Tugas/Kelas X"). */
+  addFiles(fileList, dirs = []) {
     if (this.running) { toast('Tunggu upload yang sedang berjalan selesai.', 'warning'); return; }
-    if (this.finished) { this.entries = this.entries.filter((e) => e.status !== 'done'); this.finished = false; }
-    Array.from(fileList || []).forEach((file) => {
-      if (this.entries.some((e) => e.file.name === file.name && e.file.size === file.size && e.status !== 'done')) return;
-      this.entries.push({ id: uid('up'), file, status: 'ready', loaded: 0, finalName: file.name, cls: null, error: '', destLabel: '' });
+    if (this.finished) { this.entries = this.entries.filter((e) => e.status !== 'done'); this.finished = false; this.dirs = new Set(); }
+    this.dirs = this.dirs || new Set();
+    const seen = new Set(this.entries.filter((e) => e.status !== 'done').map((e) => `${e.rel}\u0000${e.file.name}\u0000${e.file.size}`));
+    Array.from(fileList || []).forEach((x) => {
+      const file = x instanceof Blob ? x : x.file;
+      const rel = x instanceof Blob ? '' : String(x.rel || '');
+      if (!file || /^(\.DS_Store|Thumbs\.db|desktop\.ini)$/i.test(file.name)) return;
+      const key = `${rel}\u0000${file.name}\u0000${file.size}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (rel) rel.split('/').forEach((_, i, a) => this.dirs.add(a.slice(0, i + 1).join('/')));
+      this.entries.push({ id: uid('up'), file, rel, status: 'ready', loaded: 0, finalName: file.name, cls: null, error: '', destLabel: '' });
     });
+    dirs.forEach((d) => this.dirs.add(d));
+    if (this.entries.length > 400) toast(`${fmtNum(this.entries.length)} file siap diunggah — daftar hanya menampilkan 400 baris pertama.`, 'info');
     this.analyze();
     this.renderAll();
   },
+  topFolders() { return [...(this.dirs || [])].filter((d) => !d.includes('/')); },
 
   analyze() {
     const now = new Date();
@@ -3848,8 +3965,8 @@ const Uploader = {
       if (e.status === 'done') return;
       e.finalName = this.rename ? tidyFileName(e.file.name, now) : e.file.name;
       e.mime = uploadMimeFor(e.file);
-      e.cls = this.mode === 'auto' ? classifyFile({ name: e.file.name, mimeType: e.mime }) : null;
-      e.destLabel = this.mode === 'auto'
+      e.cls = this.mode === 'auto' && !e.rel ? classifyFile({ name: e.file.name, mimeType: e.mime }) : null;
+      e.destLabel = e.rel ? `${this.dest.path} › ${e.rel.split('/').join(' › ')}` : this.mode === 'auto'
         ? (e.cls ? `My Drive › ${classLabel(e.cls, now).replace(/ \/ /g, ' › ')}` : `${this.dest.path} (tidak cocok aturan)`)
         : this.dest.path;
     });
@@ -3867,7 +3984,7 @@ const Uploader = {
       done: `<span class="grid size-8 place-items-center text-emerald-600">${ic('circle-check', 'size-5')}</span>`,
       error: `<button data-remove="${e.id}" class="grid size-8 place-items-center text-rose-600" title="Hapus">${ic('circle-alert', 'size-5')}</button>`
     }[e.status];
-    const via = e.status === 'done' ? '' : this.mode === 'auto'
+    const via = e.status === 'done' ? '' : e.rel ? `<span class="${C.badge} bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">Folder</span>` : this.mode === 'auto'
       ? (e.cls ? `<span class="${C.badge} ${e.cls.via === 'rule' ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300' : 'bg-brand-100 text-brand-800 dark:bg-brand-500/15 dark:text-brand-300'}">${e.cls.via === 'rule' ? 'Aturan' : 'Kategori'}</span>` : `<span class="${C.badge} bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">Folder aktif</span>`)
       : '';
     return `<div class="flex items-center gap-3 rounded-xl border border-slate-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
@@ -3888,7 +4005,15 @@ const Uploader = {
     const el = this.modal.el;
     $('[data-dest]', el).textContent = this.dest.path;
     const list = $('[data-list]', el);
-    list.innerHTML = this.entries.length ? this.entries.map((e) => this.rowHtml(e)).join('') : '';
+    list.innerHTML = this.entries.length ? this.entries.slice(0, 400).map((e) => this.rowHtml(e)).join('') : '';
+    const tops = this.topFolders();
+    const sum = $('[data-summary]', el);
+    if (sum) {
+      sum.innerHTML = tops.length ? `<div class="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
+        <div class="flex items-center gap-1.5 font-semibold">${ic('folder-tree', 'size-4')}${tops.length} folder · ${fmtNum((this.dirs || new Set()).size - tops.length)} subfolder · ${fmtNum(this.entries.filter((e) => e.rel).length)} file di dalamnya</div>
+        <div class="mt-1 flex flex-wrap gap-1">${tops.slice(0, 12).map((t) => { const files = this.entries.filter((e) => e.rel === t || e.rel.startsWith(`${t}/`)); return `<span class="${C.badge} bg-white dark:bg-zinc-900">${ic('folder', 'size-3 text-amber-500')}${esc(t)} · ${fmtSize(files.reduce((a, e) => a + e.file.size, 0))}</span>`; }).join('')}${tops.length > 12 ? `<span>+${tops.length - 12} lagi</span>` : ''}</div>
+        <div class="mt-1">Folder dibuat di <b>${esc(this.dest.path)}</b>${this.mode === 'auto' ? ' (isi folder tidak dirapikan otomatis agar strukturnya tetap)' : ''}.</div></div>` : '';
+    }
     this.renderFooter();
   },
 
@@ -3925,7 +4050,7 @@ const Uploader = {
     if (!this.modal) return;
     const rows = $('[data-list]', this.modal.el).children;
     const idx = this.entries.indexOf(e);
-    if (rows[idx]) rows[idx].outerHTML = this.rowHtml(e);
+    if (idx < 400 && rows[idx]) rows[idx].outerHTML = this.rowHtml(e);
   },
 
   async start() {
@@ -3941,13 +4066,25 @@ const Uploader = {
     const resolver = new FolderResolver({ allowCreate, batchId: batch });
     const cur = Explorer.current();
     let lastPaint = 0;
+    // Struktur folder: buat semua folder (termasuk yang kosong) dulu, induk sebelum anak.
+    const dirMap = new Map();
+    const dirFolder = new FolderResolver({ allowCreate: true, batchId: batch });
+    const dirList = [...(this.dirs || [])].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+    for (const d of dirList) {
+      try { dirMap.set(d, await dirFolder.ensurePath(this.dest.id, d.split('/'), this.dest.path)); } catch (err) { dirMap.set(d, { error: err.message }); }
+    }
     await pool(queue, 3, async (e) => {
       try {
         e.status = 'resolving';
         this.renderRow(e);
         let parent = this.dest.id;
         let label = this.dest.path;
-        if (this.mode === 'auto' && e.cls) {
+        if (e.rel) {
+          const d = dirMap.get(e.rel) || await dirFolder.ensurePath(this.dest.id, e.rel.split('/'), this.dest.path);
+          if (d.error) throw new Error(`Folder "${e.rel}" gagal dibuat: ${d.error}`);
+          parent = d.id;
+          label = d.label;
+        } else if (this.mode === 'auto' && e.cls) {
           try {
             const d = await resolver.resolve(e.cls, { rootId: X.rootId, date: new Date() });
             parent = d.id;
@@ -3979,7 +4116,7 @@ const Uploader = {
       this.renderFooter();
     });
     if (!X.global && cur) {
-      resolver.created
+      [...resolver.created, ...dirFolder.created]
         .filter((f) => f.parents.includes(cur.id) && !X.items.some((i) => i.id === f.id))
         .forEach((f) => X.items.push(decorate({ id: f.id, name: f.name, parents: f.parents, mimeType: FOLDER_MIME, modifiedTime: new Date().toISOString() })));
     }
@@ -4698,10 +4835,12 @@ const ACTION_INFO = {
   DRIVE_RENAMED: { label: 'Shared Drive diganti nama', icon: 'pencil', cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300', undo: 'Kembalikan nama' },
   MEMBER_ADDED: { label: 'Anggota ditambahkan', icon: 'user-plus', cls: 'bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300', undo: 'Keluarkan anggota' },
   MEMBER_REMOVED: { label: 'Anggota dikeluarkan', icon: 'user-minus', cls: 'bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300', undo: 'Tambahkan kembali' },
+  MAIL_CLEANED: { label: 'Gmail dibersihkan', icon: 'mail-x', cls: 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300', undo: null },
+  PHOTOS_IMPORTED: { label: 'Foto dari Google Foto', icon: 'images', cls: 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-500/15 dark:text-fuchsia-300', undo: 'Pindahkan ke Sampah' },
   FILE_TRANSFERRED: { label: 'Disalin ke Drive lain', icon: 'arrow-left-right', cls: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-500/15 dark:text-cyan-300', undo: 'Buang salinan (& kembalikan asal)' },
   LIST_EXPORTED: { label: 'Daftar file diekspor', icon: 'file-spreadsheet', cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300', undo: 'Pindahkan file ekspor ke Sampah' }
 };
-const isUndoable = (l) => !!(l && ACTION_INFO[l.action_type] && ACTION_INFO[l.action_type].undo);
+const isUndoable = (l) => !!(l && ACTION_INFO[l.action_type] && ACTION_INFO[l.action_type].undo && !String(l.old_parent_id || '').endsWith('|deleted'));
 /** Spesifikasi izin disimpan di log sebagai "type|role|discoverable|emailAtauDomain" agar bisa di-undo. */
 const permSpec = (p) => [p.type, p.role, p.allowFileDiscovery ? 1 : 0, p.emailAddress || p.domain || ''].join('|');
 function permFromSpec(spec) {
@@ -4715,6 +4854,9 @@ function permFromSpec(spec) {
 }
 const BATCH_KIND = {
   U: { label: 'Upload file', icon: 'cloud-upload' },
+  G: { label: 'Bersihkan Gmail', icon: 'mail' },
+  F: { label: 'Google Foto → Drive', icon: 'images' },
+  L: { label: 'Lampiran Gmail → Drive', icon: 'paperclip' },
   O: { label: 'Rapikan seluruh Drive', icon: 'wand-sparkles' },
   T: { label: 'Rapikan otomatis', icon: 'wand-sparkles' },
   M: { label: 'Pindahkan item', icon: 'folder-input' },
@@ -4753,6 +4895,7 @@ const Undo = {
         }
         break;
       case 'FILE_UPLOADED':
+      case 'PHOTOS_IMPORTED':
         try { await Drive.trash(log.item_id); } catch (e) { if (e.status !== 404) throw e; }
         break;
       case 'FOLDER_CREATED': {
@@ -4809,7 +4952,7 @@ const Undo = {
     if (Busy.active) { toast(`Tunggu proses "${Busy.label}" selesai terlebih dahulu.`, 'warning'); return; }
     const counts = {};
     list.forEach((l) => { counts[l.action_type] = (counts[l.action_type] || 0) + 1; });
-    const needConfirm = list.length > 1 || counts.FILE_UPLOADED || counts.FOLDER_CREATED || counts.SHORTCUT_CREATED || counts.PERMISSION_REMOVED || counts.DRIVE_CREATED || counts.MEMBER_REMOVED || counts.FILE_TRANSFERRED;
+    const needConfirm = list.length > 1 || counts.FILE_UPLOADED || counts.PHOTOS_IMPORTED || counts.FOLDER_CREATED || counts.SHORTCUT_CREATED || counts.PERMISSION_REMOVED || counts.DRIVE_CREATED || counts.MEMBER_REMOVED || counts.FILE_TRANSFERRED;
     if (needConfirm) {
       const ok = await confirmDialog({
         title: `Undo ${list.length} perubahan?`,
@@ -5197,7 +5340,10 @@ const LogsView = {
       case 'FILE_MOVED':
       case 'SHORTCUT_CREATED':
         return `<div class="min-w-0"><b class="break-all">${esc(n.name || o.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(o.dir || '—')} ${ic('arrow-right', 'inline size-3 text-slate-400')} ${esc(n.dir || '—')}</div></div>`;
+      case 'MAIL_CLEANED':
+        return `<div class="min-w-0"><b class="break-all">${esc(l.old_name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(l.new_name)}</div></div>`;
       case 'FILE_UPLOADED':
+      case 'PHOTOS_IMPORTED':
         return `<div class="min-w-0"><b class="break-all">${esc(n.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(n.dir)}${l.old_name && l.old_name !== n.name ? ` · nama asal: ${esc(l.old_name)}` : ''}</div></div>`;
       case 'FOLDER_CREATED':
         return `<div class="min-w-0"><b class="break-all">${esc(n.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(n.dir || 'My Drive')}</div></div>`;
@@ -5219,7 +5365,7 @@ const LogsView = {
         return `<div class="min-w-0"><b class="break-all">${esc(x.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(x.dir)}</div></div>`;
       }
       case 'FILE_TRANSFERRED':
-        return `<div class="min-w-0"><b class="break-all">${esc(n.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(o.dir)} ${ic('arrow-right', 'inline size-3 text-slate-400')} ${esc(n.dir)}${String(l.old_parent_id).endsWith('|moved') ? ' · dipindahkan' : ''}</div></div>`;
+        return `<div class="min-w-0"><b class="break-all">${esc(n.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(o.dir)} ${ic('arrow-right', 'inline size-3 text-slate-400')} ${esc(n.dir)}${String(l.old_parent_id).endsWith('|moved') ? ' · dipindahkan' : String(l.old_parent_id).endsWith('|deleted') ? ' · dipindahkan permanen' : ''}</div></div>`;
       case 'LIST_EXPORTED':
         return `<div class="min-w-0"><b class="break-all">${esc(n.name)}</b><div class="truncate text-[11px] text-slate-500 dark:text-zinc-400">${esc(n.dir)}${l.old_name ? ` · ${esc(l.old_name)}` : ''}</div></div>`;
       default:
@@ -5635,6 +5781,10 @@ const NAV = [
   { id: 'shared_with_me', label: 'Dibagikan ke Saya', icon: 'share-2', scope: true },
   { id: 'starred', label: 'Berbintang', icon: 'star', scope: true },
   { id: 'recent', label: 'Terbaru', icon: 'clock', scope: true },
+  { id: 'files', label: 'Semua File per Jenis', icon: 'library' },
+  { header: 'Gmail & Foto' },
+  { id: 'mail', label: 'Bersihkan Gmail', icon: 'mail' },
+  { id: 'photos', label: 'Google Foto → Drive', icon: 'images' },
   { header: 'Rapikan' },
   { id: 'quick', label: 'Rapikan Langsung', icon: 'zap', action: () => Organizer.quick() },
   { id: 'organize', label: 'Rapikan + Pratinjau', icon: 'wand-sparkles', action: () => Organizer.open() },
@@ -5649,8 +5799,8 @@ const NAV = [
 
 const Views = {
   current: 'explorer',
-  titles: { dashboard: 'Beranda & Aktivitas', alldrives: 'Semua Drive', explorer: 'Explorer', drives: 'Kelola Drive', tools: 'Alat Kelola Data', rules: 'Aturan & Kategori', logs: 'Log & Undo', settings: 'Pengaturan' },
-  VIEWS: ['dashboard', 'alldrives', 'explorer', 'drives', 'tools', 'rules', 'logs', 'settings'],
+  titles: { dashboard: 'Beranda & Aktivitas', alldrives: 'Semua Drive', explorer: 'Explorer', drives: 'Kelola Drive', tools: 'Alat Kelola Data', rules: 'Aturan & Kategori', logs: 'Log & Undo', settings: 'Pengaturan', files: 'Semua File per Jenis', mail: 'Bersihkan Gmail', photos: 'Google Foto → Drive' },
+  VIEWS: ['dashboard', 'alldrives', 'explorer', 'files', 'mail', 'photos', 'drives', 'tools', 'rules', 'logs', 'settings'],
 
   avatar(p, cls = 'size-8 text-xs') {
     const initials = String((p && (p.name || p.email)) || '?').split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((s) => s[0].toUpperCase()).join('');
@@ -5686,6 +5836,9 @@ const Views = {
           <section id="view-dashboard" class="hidden"></section>
           <section id="view-alldrives" class="hidden"></section>
           <section id="view-explorer"></section>
+          <section id="view-files" class="hidden"></section>
+          <section id="view-mail" class="hidden"></section>
+          <section id="view-photos" class="hidden"></section>
           <section id="view-drives" class="hidden"></section>
           <section id="view-tools" class="hidden"></section>
           <section id="view-rules" class="hidden"></section>
@@ -5721,7 +5874,10 @@ const Views = {
       depth = 0;
       overlay.classList.add('hidden');
       overlay.classList.remove('grid');
-      if (this.current === 'explorer' && e.dataTransfer.files.length) Uploader.open(e.dataTransfer.files);
+      if (this.current === 'explorer' && e.dataTransfer.files.length) {
+        const dt = e.dataTransfer;
+        readDropped(dt).then((r) => { Uploader.open(); Uploader.addFiles(r.files, r.dirs); });
+      }
     });
   },
 
@@ -5800,9 +5956,11 @@ const Views = {
     if (!q) { el.innerHTML = ''; return; }
     const used = Number(q.usage) || 0;
     const limit = Number(q.limit) || 0;
+    const p = quotaParts(q);
     el.innerHTML = `<div class="mb-1.5 flex items-center justify-between text-xs"><span class="flex items-center gap-1.5 font-semibold">${ic('cloud', 'size-3.5 text-slate-400')}Penyimpanan</span><span class="text-slate-500 dark:text-zinc-400">${limit ? `${Math.round((used / limit) * 100)}%` : ''}</span></div>
       ${progressBar(limit ? (used / limit) * 100 : 2, { h: 'h-1.5', color: limit && used / limit > 0.9 ? 'bg-rose-500' : 'bg-brand-500' })}
-      <div class="mt-1.5 text-[11px] text-slate-500 dark:text-zinc-400">${fmtSize(used)} ${limit ? `dari ${fmtSize(limit)}` : 'digunakan'}</div>`;
+      <div class="mt-1.5 text-[11px] text-slate-500 dark:text-zinc-400">${fmtSize(used)} ${limit ? `dari ${fmtSize(limit)}` : '(kuota bersama organisasi)'}</div>
+      <div class="text-[11px] text-slate-400 dark:text-zinc-500">Drive ${fmtSize(p.drive)} · Gmail &amp; Foto ${fmtSize(p.other)}${p.trash ? ` · Sampah ${fmtSize(p.trash)}` : ''}</div>`;
   },
 
   accountMenu(anchor) {
@@ -5832,6 +5990,9 @@ const Views = {
     if (name === 'alldrives') MultiView.render();
     if (name === 'drives') DrivesView.render();
     if (name === 'tools') ToolsView.render();
+    if (name === 'files') FilesView.render();
+    if (name === 'mail') MailView.render();
+    if (name === 'photos') PhotosView.render();
     if (name === 'rules') RulesView.render();
     if (name === 'logs') LogsView.render();
     if (name === 'settings') SettingsView.render();
@@ -6134,7 +6295,19 @@ const Analysis = {
     this.emitting = true;
     try { this.listeners.forEach((fn) => { try { fn(this.progress); } catch (e) { console.warn(e); } }); } finally { this.emitting = false; }
   },
-  markGone(ids) { ids.forEach((id) => this.gone.add(id)); this.dirty = true; },
+  /** Tandai item hilang (dibuang/dipindah). Folder: seluruh isinya ikut ditandai. */
+  markGone(ids) {
+    const d = this.data;
+    const set = new Set(ids);
+    if (d && d.folderById && ids.some((id) => d.folderById.has(id))) {
+      const kids = new Map();
+      d.items.forEach((it) => (it.parents || []).forEach((p) => { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(it.id); }));
+      const stack = ids.filter((id) => d.folderById.has(id));
+      while (stack.length) { const id = stack.pop(); (kids.get(id) || []).forEach((k) => { if (!set.has(k)) { set.add(k); stack.push(k); } }); }
+    }
+    set.forEach((id) => this.gone.add(id));
+    this.dirty = true;
+  },
   alive(list) { return this.gone.size ? list.filter((f) => !this.gone.has(f.id)) : list; },
 
   run({ force = false } = {}) {
@@ -6255,7 +6428,8 @@ const Analysis = {
       large_top: large.slice(0, 5).map((f) => ({ id: f.id, name: f.name, size: sizeOf(f), mimeType: f.mimeType })),
       score, penalties
     };
-    return { summary, items, files: uFiles, folders: uFolders, allFolders: folders, folderById, rootId, sys, rootFiles, dupGroups, emptyTop, emptyKids, old, badMime, messyFolders, publicItems, pub, large };
+    const folderStats = typeof aggregateSizes === 'function' ? aggregateSizes(items) : null;
+    return { summary, folderStats, items, files: uFiles, folders: uFolders, allFolders: folders, folderById, rootId, sys, rootFiles, dupGroups, emptyTop, emptyKids, old, badMime, messyFolders, publicItems, pub, large };
   },
 
   pathOf(id) {
@@ -6436,11 +6610,12 @@ const DashboardView = {
     const used = q ? Number(q.usage) || 0 : 0;
     const limit = q ? Number(q.limit) || 0 : 0;
     const pct = limit ? (used / limit) * 100 : 0;
-    const storage = this.kpi('cloud', 'Penyimpanan', q ? fmtSize(used) : '<span class="skeleton inline-block h-7 w-24"></span>',
-      q ? `${limit ? `dari ${fmtSize(limit)} · ${Math.round(pct)}%` : 'tanpa batas'}${Number(q.usageInDriveTrash) ? ` · Sampah ${fmtSize(q.usageInDriveTrash)}` : ''}` : 'Memuat kuota…',
-      q && limit ? `<div class="mt-2">${progressBar(pct, { h: 'h-1.5', color: pct > 90 ? 'bg-rose-500' : pct > 75 ? 'bg-amber-500' : 'bg-brand-500' })}</div>` : '');
+    const qp = quotaParts(q);
+    const storage = this.kpi('cloud', 'Penyimpanan akun ini', q ? fmtSize(used) : '<span class="skeleton inline-block h-7 w-24"></span>',
+      q ? (qp.pooled ? 'kuota bersama organisasi' : `dari ${fmtSize(limit)} · ${Math.round(pct)}% terpakai`) : 'Memuat kuota…',
+      q ? `<div class="mt-2">${storageBreakdownHtml(q, { compact: true })}</div>` : '');
     const files = this.kpi('files', 'File & folder', s ? fmtNum(s.total_files) : Analysis.progress ? '<span class="skeleton inline-block h-7 w-20"></span>' : '—',
-      s ? `${fmtNum(s.total_folders)} folder · ${fmtSize(s.total_size)} milik Anda` : 'Klik "Analisis Ulang" untuk menghitung', '', 'text-sky-700 bg-sky-50 dark:bg-sky-500/10 dark:text-sky-300');
+      s ? `${fmtNum(s.total_folders)} folder · total ukuran file ${fmtSize(s.total_size)}` : 'Klik "Analisis Ulang" untuk menghitung', '', 'text-sky-700 bg-sky-50 dark:bg-sky-500/10 dark:text-sky-300');
     let score;
     if (s) {
       const st = scoreStatus(s.score);
@@ -6705,9 +6880,8 @@ const DrivesView = {
     if (!s || !Auth.isValid(email)) return null;
     if (email === Auth.active && X.quota) return X.quota;
     try {
-      const r = await fetch(`${DRIVE_API}/about?fields=storageQuota(limit,usage,usageInDrive,usageInDriveTrash)`, { headers: { Authorization: `Bearer ${s.token}` } });
-      if (!r.ok) return null;
-      return (await r.json()).storageQuota;
+      const a = await Drive.as(email).about();
+      return a.storageQuota;
     } catch (e) { return null; }
   },
 
@@ -6759,7 +6933,7 @@ const DrivesView = {
       return `<div class="${C.card} flex flex-col p-4 ${active ? 'ring-2 ring-brand-500/40' : ''}">
         <div class="flex items-center gap-3">${Views.avatar(p, 'size-11 text-sm')}<div class="min-w-0 flex-1"><div class="truncate font-bold">${esc(p.name || p.email)}</div><div class="truncate text-xs text-slate-500 dark:text-zinc-400">${esc(p.email)}</div></div>
           ${active ? `<span class="${C.badge} bg-brand-100 text-brand-800 dark:bg-brand-500/15 dark:text-brand-300">Dikelola</span>` : valid ? `<span class="${C.badge} bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">Masuk</span>` : `<span class="${C.badge} bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">Perlu masuk</span>`}</div>
-        <div class="mt-3 text-xs">${q ? `<div class="mb-1 flex justify-between"><span class="text-slate-500 dark:text-zinc-400">Penyimpanan</span><span class="font-semibold tabular-nums">${fmtSize(used)}${limit ? ` / ${fmtSize(limit)}` : ''}</span></div>${progressBar(limit ? (used / limit) * 100 : 2, { h: 'h-1.5', color: limit && used / limit > 0.9 ? 'bg-rose-500' : 'bg-brand-500' })}` : q === null && valid ? '<div class="skeleton h-6"></div>' : '<div class="text-slate-400">Masuk untuk melihat kuota</div>'}</div>
+        <div class="mt-3 text-xs">${q ? `<div class="mb-1 flex justify-between"><span class="text-slate-500 dark:text-zinc-400">Penyimpanan</span><span class="font-semibold tabular-nums">${fmtSize(used)}${limit ? ` / ${fmtSize(limit)}` : ''}</span></div>${storageBreakdownHtml(q, { compact: true })}` : q === null && valid ? '<div class="skeleton h-6"></div>' : '<div class="text-slate-400">Masuk untuk melihat kuota</div>'}</div>
         <div class="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-zinc-400">${ic('database', 'size-3.5')}Database: ${esc(STORE_LABEL[mode] || '')}</div>
         <div class="mt-3 flex flex-wrap gap-2">${active ? `<button data-a="setup" class="${C.btnOutline} px-3 py-1.5 text-xs">${ic('layout-grid', 'size-3.5')}Struktur Folder</button><button data-a="home" class="${C.btnGhost} px-3 py-1.5 text-xs">${ic('layout-dashboard', 'size-3.5')}Beranda</button>`
           : `<button data-signin="${esc(p.email)}" class="${C.btnPrimary} px-3 py-1.5 text-xs">${ic(valid ? 'arrow-right-left' : 'log-in', 'size-3.5')}${valid ? 'Kelola Drive ini' : 'Masuk & Kelola'}</button>${inSession ? '' : `<button data-forget="${esc(p.email)}" class="${C.btnGhost} px-2.5 py-1.5 text-xs">Lupakan</button>`}`}</div>
@@ -7766,7 +7940,7 @@ const Transfer = {
       const n = nodes[i++];
       if (!isFolder(n.item) || n.item.mimeType === SHORTCUT_MIME || n.item._isDrive) continue;
       if (nodes.length > 3000) throw new Error('Terlalu banyak item (lebih dari 3.000). Transfer folder yang lebih kecil.');
-      const params = { q: `'${qEsc(n.item.id)}' in parents and trashed = false`, fields: `nextPageToken,files(${FILE_FIELDS})` };
+      const params = { q: `'${qEsc(n.item.id)}' in parents and trashed = false`, fields: `nextPageToken,files(${FILE_FIELDS},quotaBytesUsed)` };
       if (n.item.driveId) { params.corpora = 'drive'; params.driveId = n.item.driveId; }
       const kids = await A.listAll(params, { max: 3000 });
       kids.forEach((k) => nodes.push({ item: decorate(k), parentSrc: n.item.id, top: n.top, depth: n.depth + 1 }));
@@ -7860,16 +8034,19 @@ const Transfer = {
       const copied = newId.get(t.item.id);
       if (!copied) continue;
       let moved = false;
-      if (mode === 'move' && !failedTop.has(t.item.id)) {
+      let purged = false;
+      if ((mode === 'move' || mode === 'purge') && !failedTop.has(t.item.id)) {
         if (t.item.capabilities && t.item.capabilities.canTrash === false) res.skipped.push(`${t.item.name}: disalin, tetapi asal tidak bisa dibuang (bukan milik ${from})`);
-        else {
+        else if (mode === 'purge') {
+          try { await A.req(`/files/${encodeURIComponent(t.item.id)}`, { method: 'DELETE' }); purged = true; moved = true; res.moved.push(t.item.id); } catch (e) { res.skipped.push(`${t.item.name}: disalin, asal gagal dihapus (${e.message})`); }
+        } else {
           try { await A.update(t.item.id, { trashed: true }, { fields: 'id,trashed' }); moved = true; res.moved.push(t.item.id); } catch (e) { res.skipped.push(`${t.item.name}: disalin, asal gagal dibuang (${e.message})`); }
         }
       }
       res.logs.push(LogQ.add({
         batch_id: batch, action_type: 'FILE_TRANSFERRED', item_id: copied,
         old_name: `${from} › ${fromLabel || 'Drive'} › ${t.item.name}`, new_name: `${to} › ${dest.path} › ${t.item.name}`,
-        old_parent_id: `${t.item.id}${moved ? '|moved' : ''}`, new_parent_id: `${from}|${to}`
+        old_parent_id: `${t.item.id}${purged ? '|deleted' : moved ? '|moved' : ''}`, new_parent_id: `${from}|${to}`
       }));
     }
     LogQ.flush();
@@ -7887,21 +8064,70 @@ const TransferUI = {
     items = items.filter((it) => it && !it._isDrive);
     if (!items.length) return Promise.resolve(null);
     return new Promise((resolve) => {
-      const st = { to: '', dest: 'newfolder', picked: null, mode };
+      const st = { to: '', dest: 'newfolder', picked: null, mode, plan: null, planErr: '', counting: 0, quota: new Map(), purgeOk: false };
       let finished = null;
+      let closed = false;
       const m = openModal({
         title: `Salin / pindah ${items.length} item ke Drive lain`, icon: 'arrow-left-right', size: 'lg',
         subtitle: `Dari <b>${esc(from)}</b>`,
-        body: '', onClose: () => resolve(finished)
+        body: '', onClose: () => { closed = true; resolve(finished); }
       });
+      // 1) Hitung isi & ukuran setiap item terpilih sebelum mulai (agar jelas apa yang dipindahkan).
+      Transfer.plan(items, Drive.as(from), (n) => { st.counting = n; if (!closed && !st.plan) paintPlan(); })
+        .then((nodes) => {
+          const stats = aggregateSizes(nodes.map((n) => n.item));
+          FolderSize.store(new Map([...stats].filter(([id]) => nodes.some((n) => n.item.id === id && isFolder(n.item)))), from);
+          const per = items.map((it) => {
+            const s = isFolder(it) ? (stats.get(it.id) || { size: 0, files: 0, folders: 0 }) : { size: sizeOf(it), files: 1, folders: 0 };
+            return { it, ...s };
+          });
+          st.plan = { nodes, per, size: per.reduce((a, r) => a + r.size, 0), files: per.reduce((a, r) => a + r.files, 0), folders: per.reduce((a, r) => a + r.folders + (isFolder(r.it) ? 1 : 0), 0) };
+        })
+        .catch((e) => { st.planErr = e.message; })
+        .finally(() => { if (!closed) paint(); });
+      const loadQuota = (email) => {
+        if (!email || st.quota.has(email)) return;
+        st.quota.set(email, null);
+        Drive.as(email).about().then((a) => { st.quota.set(email, a.storageQuota); }).catch(() => st.quota.set(email, false)).finally(() => { if (!closed) paint(); });
+      };
       const targets = () => Object.keys(Auth.sessions).filter((e) => e !== from);
+      const planHtml = () => {
+        if (st.planErr) return `<div class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.planErr)}</div>`;
+        if (!st.plan) return `<div class="rounded-xl bg-slate-50 p-3 text-sm text-slate-600 dark:bg-zinc-950 dark:text-zinc-300">${ic('loader-circle', 'mr-1.5 inline size-4 spin text-brand-500')}Menghitung isi &amp; ukuran folder…${st.counting ? ` <b>${fmtNum(st.counting)}</b> item` : ''}</div>`;
+        const p = st.plan;
+        return `<div class="overflow-hidden rounded-xl border border-slate-200 dark:border-zinc-800"><div class="dtp-scroll max-h-56 overflow-y-auto"><table class="w-full text-sm">
+          <thead class="sticky top-0 bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500 dark:bg-zinc-950"><tr><th class="px-3 py-2">Item</th><th class="px-3 py-2 text-right">Isi</th><th class="px-3 py-2 text-right">Ukuran</th></tr></thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${p.per.map((r) => { const meta = itemMeta(r.it); return `<tr><td class="max-w-0 px-3 py-1.5"><span class="flex items-center gap-2">${ic(meta.icon, `size-4 shrink-0 ${meta.color}`)}<span class="truncate" title="${esc(r.it.name)}">${esc(r.it.name)}</span></span></td>
+            <td class="whitespace-nowrap px-3 py-1.5 text-right text-xs text-slate-500">${isFolder(r.it) ? `${fmtNum(r.files)} file${r.folders ? ` · ${fmtNum(r.folders)} folder` : ''}` : 'file'}</td>
+            <td class="whitespace-nowrap px-3 py-1.5 text-right text-xs font-semibold tabular-nums">${fmtSize(r.size)}</td></tr>`; }).join('')}</tbody></table></div>
+          <div class="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-3 py-2 text-sm dark:border-zinc-800 dark:bg-zinc-950"><span>Total <b>${fmtNum(p.files)}</b> file${p.folders ? ` dalam <b>${fmtNum(p.folders)}</b> folder` : ''}</span><b class="tabular-nums">${fmtSize(p.size)}</b></div></div>`;
+      };
+      const quotaHtml = () => {
+        if (!st.to) return '';
+        const q = st.quota.get(st.to);
+        if (q === undefined || q === null) return `<p class="mt-2 text-xs text-slate-500">${ic('loader-circle', 'mr-1 inline size-3.5 spin')}Memeriksa sisa ruang ${esc(st.to)}…</p>`;
+        if (q === false) return '';
+        const qp = quotaParts(q);
+        const need = st.plan ? st.plan.size : 0;
+        const short = !qp.pooled && st.plan && need > qp.free;
+        return `<div class="mt-2 rounded-xl ${short ? 'bg-rose-50 text-rose-800 dark:bg-rose-500/10 dark:text-rose-300' : 'bg-slate-50 text-slate-600 dark:bg-zinc-950 dark:text-zinc-300'} p-2.5 text-xs">
+          ${short ? `${ic('triangle-alert', 'mr-1 inline size-3.5')}<b>Ruang tidak cukup.</b> Perlu ${fmtSize(need)}, sisa di ${esc(st.to)} hanya ${fmtSize(qp.free)}. Kosongkan Sampah / file besar di akun tujuan dulu.` : `${ic('hard-drive', 'mr-1 inline size-3.5')}Sisa ruang tujuan: <b>${qp.pooled ? 'kuota bersama organisasi' : fmtSize(qp.free)}</b>${st.plan && !qp.pooled ? ` · setelah transfer ±${fmtSize(Math.max(0, qp.free - need))}` : ''}`}</div>`;
+      };
+      const paintPlan = () => { const box = $('[data-planbox]', m.el); if (box) box.innerHTML = planHtml(); };
       const paint = () => {
         const list = targets();
         const valid = list.filter((e) => Auth.isValid(e));
         if (!valid.includes(st.to)) st.to = valid[0] || '';
-        const folders = items.filter(isFolder).length;
+        loadQuota(st.to);
+        const q = st.to && st.quota.get(st.to);
+        const short = q && st.plan && !quotaParts(q).pooled && st.plan.size > quotaParts(q).free;
+        const MODES = [
+          ['copy', 'Salin', 'copy', 'Item asal tetap ada.'],
+          ['move', 'Pindahkan', 'move-right', 'Asal masuk Sampah (bisa di-undo 30 hari).'],
+          ['purge', 'Pindahkan permanen', 'flame', 'Asal dihapus selamanya — ruang langsung lega. Tidak bisa di-undo.']
+        ];
         m.setBody(`<div class="space-y-4">
-          <div class="rounded-xl bg-slate-50 p-3 text-sm dark:bg-zinc-950">${DataOps.names(items, 4)}${folders ? `<p class="mt-2 text-xs text-slate-500">${folders} folder disalin beserta seluruh isinya.</p>` : ''}</div>
+          <div data-planbox>${planHtml()}</div>
           <div><div class="${C.label}">Ke akun / Drive</div>
             ${list.length ? `<div class="grid gap-2 sm:grid-cols-2">${list.map((e) => {
               const ok = Auth.isValid(e);
@@ -7909,8 +8135,8 @@ const TransferUI = {
                 <input type="radio" name="to" value="${esc(e)}" ${st.to === e ? 'checked' : ''} ${ok ? '' : 'disabled'}>${Views.avatar(Auth.sessions[e].profile, 'size-8 text-xs')}
                 <span class="min-w-0 flex-1"><span class="block truncate text-sm font-semibold">${esc(accountName(e))}</span><span class="block truncate text-xs text-slate-500">${esc(e)}</span></span>
                 ${ok ? '' : `<button type="button" data-reauth="${esc(e)}" class="${C.btnOutline} px-2.5 py-1 text-xs">Masuk ulang</button>`}</label>`;
-            }).join('')}</div>` : ''}
-            <button type="button" data-addacc class="${C.btnGhost} mt-2 text-xs">${ic('user-plus', 'size-3.5')}Tambahkan akun lain</button></div>
+            }).join('')}</div>` : `<div class="rounded-xl border border-dashed border-slate-300 p-3 text-sm text-slate-600 dark:border-zinc-700 dark:text-zinc-300">${ic('info', 'mr-1 inline size-4')}Belum ada akun lain. Tambahkan akun Google tujuan terlebih dahulu.</div>`}
+            <button type="button" data-addacc class="${list.length ? C.btnGhost : C.btnOutline} mt-2 text-xs">${ic('user-plus', 'size-3.5')}Tambahkan akun lain</button>${quotaHtml()}</div>
           <div><div class="${C.label}">Simpan di</div>
             <div class="space-y-1.5 text-sm">
               <label class="flex items-center gap-2"><input type="radio" name="dest" value="newfolder" ${st.dest === 'newfolder' ? 'checked' : ''}>Folder baru <b>"Kiriman dari ${esc(accountName(from))}"</b> di My Drive</label>
@@ -7918,15 +8144,21 @@ const TransferUI = {
               <label class="flex flex-wrap items-center gap-2"><input type="radio" name="dest" value="pick" ${st.dest === 'pick' ? 'checked' : ''}>Folder pilihan: <button type="button" data-pick class="${C.btnOutline} px-2.5 py-1 text-xs" ${st.to ? '' : 'disabled'}>${ic('folder-search', 'size-3.5')}${st.picked ? esc(st.picked.path || st.picked.name) : 'Pilih folder…'}</button></label>
             </div></div>
           <div><div class="${C.label}">Cara</div>
-            <div class="grid gap-2 sm:grid-cols-2">${[['copy', 'Salin', 'copy', 'Item asal tetap ada.'], ['move', 'Pindahkan', 'move-right', 'Salin, lalu item asal ke Sampah (bisa di-undo).']].map(([v, l, i, d]) => `<label class="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 p-2.5 has-[:checked]:border-brand-500 has-[:checked]:bg-brand-50/60 dark:border-zinc-800 dark:has-[:checked]:bg-brand-950/30"><input type="radio" name="mode" value="${v}" ${st.mode === v ? 'checked' : ''} class="mt-0.5"><span><span class="flex items-center gap-1.5 text-sm font-semibold">${ic(i, 'size-4 text-slate-400')}${l}</span><span class="block text-xs text-slate-500 dark:text-zinc-400">${d}</span></span></label>`).join('')}</div></div>
+            <div class="grid gap-2 sm:grid-cols-3">${MODES.map(([v, l, i, d]) => `<label class="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 p-2.5 ${v === 'purge' ? 'has-[:checked]:border-rose-500 has-[:checked]:bg-rose-50/70 dark:has-[:checked]:bg-rose-500/10' : 'has-[:checked]:border-brand-500 has-[:checked]:bg-brand-50/60 dark:has-[:checked]:bg-brand-950/30'} dark:border-zinc-800"><input type="radio" name="mode" value="${v}" ${st.mode === v ? 'checked' : ''} class="mt-0.5"><span><span class="flex items-center gap-1.5 text-sm font-semibold ${v === 'purge' ? 'text-rose-700 dark:text-rose-300' : ''}">${ic(i, 'size-4 opacity-60')}${l}</span><span class="block text-xs text-slate-500 dark:text-zinc-400">${d}</span></span></label>`).join('')}</div>
+            ${st.mode === 'purge' ? `<div class="mt-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-500/10 dark:text-rose-200">Item asal di <b>${esc(from)}</b> akan <b>dihapus permanen</b> setelah seluruh isinya berhasil disalin. Item yang gagal disalin tidak dihapus.
+              <label class="mt-2 block font-semibold">Ketik <b>HAPUS</b> untuk mengonfirmasi<input data-purge class="${C.input} mt-1" autocomplete="off" placeholder="HAPUS"></label></div>` : ''}</div>
           <p class="text-xs text-slate-500 dark:text-zinc-400">${ic('info', 'inline size-3.5')} Bila diizinkan, file disalin langsung di server Google (cepat, format Google Docs tetap). Jika kebijakan sekolah/organisasi melarang berbagi ke luar, file diunduh lalu diunggah lewat browser ini.</p>
         </div>`);
-        m.setFooter(`<button data-cancel class="${C.btnGhost}">Batal</button><button data-go class="${C.btnPrimary}" ${st.to && (st.dest !== 'pick' || st.picked) ? '' : 'disabled'}>${ic('arrow-left-right', 'size-4')}Mulai ${st.mode === 'move' ? 'Pindahkan' : 'Salin'}</button>`);
+        const ready = () => st.to && st.plan && !short && (st.dest !== 'pick' || st.picked) && (st.mode !== 'purge' || st.purgeOk);
+        const label = { copy: 'Salin', move: 'Pindahkan', purge: 'Pindahkan Permanen' }[st.mode];
+        m.setFooter(`<button data-cancel class="${C.btnGhost}">Batal</button><button data-go class="${st.mode === 'purge' ? C.btnDanger : C.btnPrimary}" ${ready() ? '' : 'disabled'}>${ic('arrow-left-right', 'size-4')}Mulai ${label}${st.plan ? ` (${fmtSize(st.plan.size)})` : ''}</button>`);
         $('[data-cancel]', m.el).onclick = () => m.close();
-        $('[data-go]', m.el).onclick = () => this.run(m, items, { from, fromLabel, ...st }, (r) => { finished = r; });
+        $('[data-go]', m.el).onclick = () => { if (ready()) this.run(m, items, { from, fromLabel, ...st, nodes: st.plan.nodes }, (r) => { finished = r; }); };
         $$('input[name="to"]', m.el).forEach((r) => { r.onchange = () => { st.to = r.value; st.picked = null; paint(); }; });
         $$('input[name="dest"]', m.el).forEach((r) => { r.onchange = () => { st.dest = r.value; paint(); }; });
-        $$('input[name="mode"]', m.el).forEach((r) => { r.onchange = () => { st.mode = r.value; paint(); }; });
+        $$('input[name="mode"]', m.el).forEach((r) => { r.onchange = () => { st.mode = r.value; st.purgeOk = false; paint(); }; });
+        const pg = $('[data-purge]', m.el);
+        if (pg) pg.oninput = () => { st.purgeOk = pg.value.trim().toUpperCase() === 'HAPUS'; const g = $('[data-go]', m.el); if (g) g.disabled = !ready(); };
         $$('[data-reauth]', m.el).forEach((b) => { b.onclick = (e) => { e.preventDefault(); Auth.reauth(b.dataset.reauth).then(() => paint()).catch((err) => toast(err.message, 'error')); }; });
         $('[data-addacc]', m.el).onclick = () => { MultiView.addAccount().then(() => paint()); };
         const pk = $('[data-pick]', m.el);
@@ -7941,7 +8173,7 @@ const TransferUI = {
     });
   },
 
-  async run(m, items, { from, fromLabel, to, dest, picked, mode }, setResult) {
+  async run(m, items, { from, fromLabel, to, dest, picked, mode, nodes: planned }, setResult) {
     m.setDismissible(false);
     const status = (title, sub, pct) => {
       m.setBody(`<div class="py-6 text-center"><div class="mx-auto mb-3 grid size-12 place-items-center rounded-2xl bg-brand-50 text-brand-700 dark:bg-brand-950 dark:text-brand-300">${ic('arrow-left-right', 'size-6')}</div>
@@ -7954,8 +8186,8 @@ const TransferUI = {
     try {
       const A = Drive.as(from);
       const B = Drive.as(to);
-      status('Menghitung isi folder…', '');
-      const nodes = await Transfer.plan(items, A, (n) => status('Menghitung isi folder…', `${fmtNum(n)} item`));
+      status('Menyiapkan…', '');
+      const nodes = planned || await Transfer.plan(items, A, (n) => status('Menghitung isi folder…', `${fmtNum(n)} item`));
       let target;
       if (dest === 'pick' && picked) target = { id: picked.id, path: picked.path || picked.name };
       else if (dest === 'root') target = { id: (await B.get('root', 'id')).id, path: 'My Drive' };
@@ -7966,7 +8198,7 @@ const TransferUI = {
         const f = (ex.files && ex.files[0]) || await B.create({ name, mimeType: FOLDER_MIME, parents: [rootId] }, 'id,name');
         target = { id: f.id, path: `My Drive › ${name}` };
       }
-      result = await Transfer.execute(nodes, { from, to, dest: target, mode, fromLabel, onProgress: (d, n, name) => status(`${mode === 'move' ? 'Memindahkan' : 'Menyalin'} ${d}/${n} item…`, name, (d / n) * 100) });
+      result = await Transfer.execute(nodes, { from, to, dest: target, mode, fromLabel, onProgress: (d, n, name) => status(`${mode === 'copy' ? 'Menyalin' : 'Memindahkan'} ${d}/${n} item…`, name, (d / n) * 100) });
       result.target = target;
       result.to = to;
     } catch (e) {
@@ -7980,22 +8212,23 @@ const TransferUI = {
     }
     Busy.end();
     setResult(result);
+    const undoable = result.logs.filter(isUndoable);
     m.setDismissible(true);
     const ok = result.ok + result.folders;
     m.setTitle(result.fail.length ? 'Transfer selesai sebagian' : 'Transfer selesai!', `Ke <b>${esc(to)}</b> › ${esc(result.target.path)}`);
     const how = [result.how.server + result.how.share ? `${result.how.server + result.how.share} disalin di server Google` : '', result.how.stream ? `${result.how.stream} diunduh-unggah lewat browser` : ''].filter(Boolean).join(' · ');
     m.setBody(`<div class="space-y-3">
       <div class="grid grid-cols-3 gap-2 text-center">${[['File', result.ok], ['Folder', result.folders], ['Gagal', result.fail.length]].map(([l, v]) => `<div class="rounded-xl bg-slate-50 p-3 dark:bg-zinc-950"><div class="text-xl font-extrabold tabular-nums ${l === 'Gagal' && v ? 'text-rose-600' : ''}">${v}</div><div class="text-xs text-slate-500">${l}</div></div>`).join('')}</div>
-      ${how ? `<p class="text-xs text-slate-500 dark:text-zinc-400">${esc(how)}.${result.moved.length ? ` ${result.moved.length} item asal dipindah ke Sampah ${esc(from)}.` : ''}</p>` : ''}
+      ${how ? `<p class="text-xs text-slate-500 dark:text-zinc-400">${esc(how)}.${result.moved.length ? ` ${result.moved.length} item asal ${mode === 'purge' ? 'dihapus permanen dari' : 'dipindah ke Sampah'} ${esc(from)}.` : ''}</p>` : ''}
       ${result.fail.length || result.skipped.length ? `<div class="dtp-scroll max-h-40 overflow-y-auto rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-500/10 dark:text-amber-200">${[...result.fail, ...result.skipped].map((x) => `<div>• ${esc(x)}</div>`).join('')}</div>` : ''}
     </div>`);
-    m.setFooter(`${result.logs.length ? `<button data-undo class="${C.btnGhost} mr-auto">${ic('undo-2', 'size-4')}Undo</button>` : ''}
+    m.setFooter(`${undoable.length ? `<button data-undo class="${C.btnGhost} mr-auto">${ic('undo-2', 'size-4')}Undo</button>` : ''}
       <a class="${C.btnOutline}" target="_blank" rel="noopener" href="https://drive.google.com/drive/folders/${encodeURIComponent(result.target.id)}?authuser=${encodeURIComponent(to)}">${ic('external-link', 'size-4')}Buka di Drive tujuan</a>
       <button data-done class="${C.btnPrimary}">Selesai</button>`);
     const u = $('[data-undo]', m.el);
-    if (u) u.onclick = () => { m.close(); Undo.run(result.logs); };
+    if (u) u.onclick = () => { m.close(); Undo.run(undoable); };
     $('[data-done]', m.el).onclick = () => m.close();
-    if (ok) toast(`${ok} item ${mode === 'move' ? 'dipindahkan' : 'disalin'} ke ${to}.`, 'success', { action: { label: 'Undo', onClick: () => Undo.run(result.logs) } });
+    if (ok) toast(`${ok} item ${mode === 'copy' ? 'disalin' : 'dipindahkan'} ke ${to}.`, 'success', undoable.length ? { action: { label: 'Undo', onClick: () => Undo.run(undoable) } } : {});
     if (Views.current === 'explorer') Explorer.render();
     if (Views.current === 'alldrives') MultiView.afterTransfer();
   }
@@ -8142,7 +8375,7 @@ const MultiView = {
       <div class="flex items-center gap-3"><span class="relative">${Views.avatar(prof, 'size-11 text-sm')}<span class="absolute -bottom-0.5 -right-0.5 size-3.5 rounded-full ring-2 ring-white dark:ring-zinc-900" style="background:${this.colorOf(e)}"></span></span>
         <div class="min-w-0 flex-1"><div class="truncate font-bold">${esc(accountName(e))}</div><div class="truncate text-xs text-slate-500 dark:text-zinc-400">${esc(e)}</div></div>
         ${active ? `<span class="${C.badge} bg-brand-100 text-brand-800 dark:bg-brand-500/15 dark:text-brand-300">Aktif</span>` : valid ? `<span class="${C.badge} bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" title="Token berlaku ± ${left} menit">Siap</span>` : `<span class="${C.badge} bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">Perlu masuk</span>`}</div>
-      <div class="mt-3 text-xs">${q ? `<div class="mb-1 flex justify-between"><span class="text-slate-500 dark:text-zinc-400">Penyimpanan</span><span class="font-semibold tabular-nums">${fmtSize(u)}${l ? ` / ${fmtSize(l)}` : ''}</span></div>${progressBar(l ? (u / l) * 100 : 2, { h: 'h-1.5', color: l && u / l > 0.9 ? 'bg-rose-500' : 'bg-brand-500' })}` : valid && d.loading ? '<div class="skeleton h-7"></div>' : `<div class="text-slate-400">${valid ? esc(d.err || '—') : 'Masuk ulang untuk melihat data Drive ini'}</div>`}</div>
+      <div class="mt-3 text-xs">${q ? `<div class="mb-1 flex justify-between"><span class="text-slate-500 dark:text-zinc-400">Penyimpanan</span><span class="font-semibold tabular-nums">${fmtSize(u)}${l ? ` / ${fmtSize(l)}` : ''}</span></div>${storageBreakdownHtml(q, { compact: true })}` : valid && d.loading ? '<div class="skeleton h-7"></div>' : `<div class="text-slate-400">${valid ? esc(d.err || '—') : 'Masuk ulang untuk melihat data Drive ini'}</div>`}</div>
       <div class="mt-3 grid grid-cols-3 gap-2 text-center text-xs">
         <div class="rounded-lg bg-slate-50 p-2 dark:bg-zinc-950"><div class="font-bold tabular-nums">${sum ? fmtNum(sum.total_files) : '—'}</div><div class="text-slate-500">file</div></div>
         <div class="rounded-lg bg-slate-50 p-2 dark:bg-zinc-950"><div class="font-bold tabular-nums ${sum ? scoreStatus(sum.score).cls : ''}">${sum ? sum.score : '—'}</div><div class="text-slate-500">skor</div></div>
@@ -8175,11 +8408,11 @@ const MultiView = {
 
   table(rows) {
     const cell = (v) => `<td class="px-3 py-2 text-right tabular-nums">${v}</td>`;
-    return `<div class="border-b border-slate-100 px-5 py-4 dark:border-zinc-800"><h2 class="font-bold">Perbandingan Drive</h2><p class="text-xs text-slate-500 dark:text-zinc-400">Angka dari analisis terakhir tiap akun.</p></div>
-      <div class="dtp-scroll overflow-x-auto"><table class="w-full min-w-[760px] text-sm"><thead class="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-950 dark:text-zinc-400"><tr>
-        <th class="px-5 py-2 text-left">Akun</th><th class="px-3 py-2 text-right">Terpakai</th><th class="px-3 py-2 text-right">Kapasitas</th><th class="px-3 py-2 text-right">File</th><th class="px-3 py-2 text-right">Folder</th><th class="px-3 py-2 text-right">Skor</th><th class="px-3 py-2 text-right">Duplikat</th><th class="px-3 py-2 text-right">Publik</th><th class="px-3 py-2 text-right">Aktivitas 30 h</th></tr></thead>
+    return `<div class="border-b border-slate-100 px-5 py-4 dark:border-zinc-800"><h2 class="font-bold">Perbandingan Drive</h2><p class="text-xs text-slate-500 dark:text-zinc-400">Penyimpanan langsung dari Google untuk tiap akun; jumlah file & skor dari analisis terakhir.</p></div>
+      <div class="dtp-scroll overflow-x-auto"><table class="w-full min-w-[980px] text-sm"><thead class="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-950 dark:text-zinc-400"><tr>
+        <th class="px-5 py-2 text-left">Akun</th><th class="px-3 py-2 text-right">File Drive</th><th class="px-3 py-2 text-right">Sampah</th><th class="px-3 py-2 text-right">Gmail &amp; Foto</th><th class="px-3 py-2 text-right">Total terpakai</th><th class="px-3 py-2 text-right">Kapasitas</th><th class="px-3 py-2 text-right">File</th><th class="px-3 py-2 text-right">Folder</th><th class="px-3 py-2 text-right">Skor</th><th class="px-3 py-2 text-right">Duplikat</th><th class="px-3 py-2 text-right">Publik</th><th class="px-3 py-2 text-right">Aktivitas 30 h</th></tr></thead>
       <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${rows.map((r) => `<tr><td class="px-5 py-2"><span class="flex items-center gap-2"><span class="inline-block size-2.5 shrink-0 rounded-full" style="background:${this.colorOf(r.e)}"></span><span class="truncate">${esc(r.e)}</span></span></td>
-        ${cell(r.d.about ? fmtSize(r.d.about.usage) : '—')}${cell(r.d.about && Number(r.d.about.limit) ? fmtSize(r.d.about.limit) : '—')}${cell(r.sum ? fmtNum(r.sum.total_files) : '—')}${cell(r.sum ? fmtNum(r.sum.total_folders) : '—')}${cell(r.sum ? r.sum.score : '—')}${cell(r.sum ? fmtNum(r.sum.dup_files) : '—')}${cell(r.sum ? fmtNum(r.sum.public_files) : '—')}${cell(r.d.stats ? fmtNum(r.d.stats.in_range) : '—')}</tr>`).join('')}</tbody></table></div>`;
+        ${(() => { const p = quotaParts(r.d.about); return p ? cell(fmtSize(p.drive)) + cell(fmtSize(p.trash)) + cell(fmtSize(p.other)) + cell(`<b>${fmtSize(p.usage)}</b>`) + cell(p.pooled ? 'Bersama' : fmtSize(p.limit)) : cell('—').repeat(5); })()}${cell(r.sum ? fmtNum(r.sum.total_files) : '—')}${cell(r.sum ? fmtNum(r.sum.total_folders) : '—')}${cell(r.sum ? r.sum.score : '—')}${cell(r.sum ? fmtNum(r.sum.dup_files) : '—')}${cell(r.sum ? fmtNum(r.sum.public_files) : '—')}${cell(r.d.stats ? fmtNum(r.d.stats.in_range) : '—')}</tr>`).join('')}</tbody></table></div>`;
   },
 
   /* ---------- Pencarian lintas Drive ---------- */
@@ -8289,6 +8522,1105 @@ const MultiView = {
         if (r) { this.search.sel.clear(); this.renderResults(); }
       }
     };
+  }
+};
+
+/* =====================================================================
+ *  31. UKURAN FOLDER (total isi, rekursif)
+ *  Sumber data: (1) hasil hitung tepat per folder / per Shared Drive (cache sesi),
+ *  (2) hasil Analisis My Drive (file milik akun ini). Semua angka = isi seluruh subfolder.
+ * ===================================================================== */
+const SIZE_FIELDS = 'nextPageToken,files(id,name,mimeType,size,quotaBytesUsed,parents,driveId)';
+
+/** Menjumlahkan ukuran & jumlah file ke SETIAP folder leluhurnya. */
+function aggregateSizes(items) {
+  const byId = new Map(items.map((i) => [i.id, i]));
+  const stats = new Map();
+  const ensure = (id) => { let s = stats.get(id); if (!s) { s = { size: 0, files: 0, folders: 0 }; stats.set(id, s); } return s; };
+  items.forEach((it) => {
+    const folder = it.mimeType === FOLDER_MIME;
+    if (folder) ensure(it.id);
+    if (it.mimeType === SHORTCUT_MIME) return;
+    const seen = new Set();
+    let p = it.parents && it.parents[0];
+    while (p && !seen.has(p) && seen.size < 80) {
+      seen.add(p);
+      const s = ensure(p);
+      if (folder) s.folders++; else { s.files++; s.size += sizeOf(it); }
+      const pf = byId.get(p);
+      p = pf && pf.parents && pf.parents[0];
+    }
+  });
+  return stats;
+}
+
+const FolderSize = {
+  exact: new Map(),     // `${email}|${id}` → {size, files, folders, at}
+  pending: new Map(),   // key → Promise
+  autoTried: new Set(),
+
+  key(id, email = Auth.active) { return `${email}|${id}`; },
+  get(id, email = Auth.active) {
+    if (!id) return null;
+    const e = this.exact.get(this.key(id, email));
+    if (e) return { ...e, exact: true };
+    const d = Analysis.data;
+    if (d && d.email === email && d.folderStats) {
+      const s = d.folderStats.get(id);
+      if (s) return { ...s, exact: false };
+      if (d.folderById && d.folderById.has(id)) return { size: 0, files: 0, folders: 0, exact: false };
+    }
+    return null;
+  },
+  isPending(id, email = Auth.active) { return this.pending.has(this.key(id, email)); },
+  store(stats, email, at = Date.now()) { stats.forEach((s, id) => this.exact.set(this.key(id, email), { ...s, at })); },
+  forget(email) { [...this.exact.keys()].forEach((k) => { if (k.startsWith(`${email}|`)) this.exact.delete(k); }); },
+  label(s) { return s ? `${fmtSize(s.size)} · ${fmtNum(s.files)} file${s.folders ? ` · ${fmtNum(s.folders)} subfolder` : ''}` : ''; },
+
+  /** Menghitung isi satu folder (BFS, 20 folder per kueri). Shared Drive utuh: satu kueri seluruh drive. */
+  compute(item, { email = Auth.active, quiet = false } = {}) {
+    if (!item) return Promise.resolve(null);
+    const k = this.key(item.id, email);
+    if (this.pending.has(k)) return this.pending.get(k);
+    const api = Drive.as(email);
+    const job = (async () => {
+      let items;
+      if (item._isDrive) {
+        items = await api.listAll({ q: 'trashed = false', corpora: 'drive', driveId: item.id, pageSize: 1000, fields: SIZE_FIELDS }, { max: 60000 });
+        items = items.map((f) => (f.parents && f.parents.length ? f : { ...f, parents: [item.id] }));
+      } else {
+        items = [];
+        let level = [item.id];
+        let guard = 0;
+        while (level.length && guard++ < 60) {
+          const next = [];
+          for (let i = 0; i < level.length; i += 20) {
+            const ids = level.slice(i, i + 20);
+            const params = { q: `(${ids.map((id) => `'${qEsc(id)}' in parents`).join(' or ')}) and trashed = false`, pageSize: 1000, fields: SIZE_FIELDS };
+            if (item.driveId) { params.corpora = 'drive'; params.driveId = item.driveId; }
+            const kids = await api.listAll(params, { max: 30000 });
+            kids.forEach((f) => { items.push(f); if (f.mimeType === FOLDER_MIME) next.push(f.id); });
+            if (items.length > 30000) throw new Error('Folder terlalu besar untuk dihitung (lebih dari 30.000 item).');
+          }
+          level = next;
+        }
+      }
+      const stats = aggregateSizes(items);
+      if (!stats.has(item.id)) stats.set(item.id, { size: 0, files: 0, folders: 0 });
+      this.store(stats, email);
+      return { ...stats.get(item.id), exact: true };
+    })();
+    this.pending.set(k, job);
+    job.catch((e) => { if (!quiet) toast(`Ukuran "${item.name}" gagal dihitung: ${e.message}`, 'error'); })
+      .finally(() => { this.pending.delete(k); if (Views.current === 'explorer') { Explorer.renderContent(); Explorer.renderStatus(); } });
+    if (Views.current === 'explorer') Explorer.renderContent();
+    return job;
+  },
+
+  /** Hitung semua folder yang sedang tampil (berurutan, 2 sekaligus). */
+  async computeVisible(items) {
+    const todo = items.filter((it) => isFolder(it) && it.mimeType !== SHORTCUT_MIME && !(this.get(it.id) || {}).exact);
+    if (!todo.length) return;
+    if (X.scope === 'my_drive' && !Analysis.has() && !Analysis.running) Analysis.run().catch(() => {});
+    await runChunked(todo, (it) => this.compute(it, { quiet: true }).catch(() => null), { chunkSize: 2, pauseMs: 80 });
+  },
+
+  /** My Drive: jalankan analisis sekali per sesi agar ukuran semua folder langsung tampil. */
+  autoFor(scope) {
+    if (scope !== 'my_drive' || Analysis.has() || Analysis.running || this.autoTried.has(Auth.active)) return;
+    this.autoTried.add(Auth.active);
+    Analysis.run().catch(() => {});
+  },
+
+  cellHtml(it, { compact = false } = {}) {
+    if (it.mimeType === SHORTCUT_MIME) return '—';
+    const s = this.get(it.id);
+    if (s) return compact ? fmtSize(s.size) : `<span data-tip="${esc(`<b>Isi folder</b><br>${this.label(s)}${s.exact ? '' : '<br><span class=\'opacity-70\'>File milik Anda (dari analisis)</span>'}`)}">${fmtSize(s.size)}<span class="block text-[10px] text-slate-400">${fmtNum(s.files)} file</span></span>`;
+    if (this.isPending(it.id) || (X.scope === 'my_drive' && Analysis.running && !it._isDrive)) return `${ic('loader-circle', 'inline size-3.5 spin text-brand-500')}`;
+    return `<button data-act="fsize" data-id="${esc(it.id)}" class="rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-brand-700 hover:bg-brand-50 dark:text-brand-300 dark:hover:bg-brand-950/40" title="Hitung total ukuran isi folder">Hitung</button>`;
+  }
+};
+Analysis.on(() => {
+  if (Analysis.running || !Analysis.data) return;
+  if (!Analysis.data.folderStats) Analysis.data.folderStats = aggregateSizes(Analysis.data.items || []);
+  if (Views.current === 'explorer' && !FolderSize.painting) { FolderSize.painting = true; try { Explorer.renderContent(); Explorer.renderStatus(); } finally { FolderSize.painting = false; } }
+});
+
+/* =====================================================================
+ *  32. SEMUA FILE PER JENIS — daftar rata (tanpa folder) + lokasi asal
+ * ===================================================================== */
+const FILE_KINDS = [
+  { id: 'document', label: 'Dokumen', sub: 'Docs, Word, TXT', icon: 'file-text', cats: ['document'] },
+  { id: 'spreadsheet', label: 'Spreadsheet', sub: 'Sheets, Excel, CSV', icon: 'sheet', cats: ['spreadsheet'] },
+  { id: 'presentation', label: 'Presentasi', sub: 'Slides, PowerPoint', icon: 'presentation', cats: ['presentation'] },
+  { id: 'pdf', label: 'PDF', sub: 'Dokumen PDF', icon: 'file-type', cats: ['pdf'] },
+  { id: 'image', label: 'Gambar', sub: 'JPG, PNG, HEIC…', icon: 'image', cats: ['image'] },
+  { id: 'video', label: 'Video', sub: 'MP4, MOV, MKV…', icon: 'film', cats: ['video'] },
+  { id: 'audio', label: 'Musik & Audio', sub: 'MP3, M4A, WAV…', icon: 'music', cats: ['audio'] },
+  { id: 'other', label: 'Lainnya', sub: 'ZIP, APK, formulir…', icon: 'file', cats: null }
+];
+const kindOf = (f) => {
+  const c = f._cat === 'shortcut' ? f._targetCat : f._cat;
+  const k = FILE_KINDS.find((x) => x.cats && x.cats.includes(c));
+  return k ? k.id : 'other';
+};
+const FILES_SORTS = [['name', 'Nama A–Z'], ['size', 'Terbesar'], ['newest', 'Terbaru diubah'], ['oldest', 'Terlama diubah']];
+
+const FilesView = {
+  st: null,
+  reset() { this.st = { kind: 'document', q: '', sort: 'newest', limit: 200, sel: new Set(), shared: false, sharedItems: null, sharedLoading: false }; },
+
+  all() {
+    const d = Analysis.has() ? Analysis.data : null;
+    const own = d ? Analysis.alive(d.files).filter((f) => f.mimeType !== SHORTCUT_MIME) : [];
+    const shared = this.st.shared && this.st.sharedItems ? this.st.sharedItems : [];
+    return own.concat(shared);
+  },
+  groups(list) {
+    const g = Object.fromEntries(FILE_KINDS.map((k) => [k.id, { count: 0, size: 0 }]));
+    list.forEach((f) => { const k = g[kindOf(f)]; k.count++; k.size += sizeOf(f); });
+    return g;
+  },
+  shown(list) {
+    const q = normText(this.st.q.trim());
+    let out = list.filter((f) => kindOf(f) === this.st.kind && (!q || normText(f.name).includes(q) || normText(this.where(f)).includes(q)));
+    const coll = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
+    const s = this.st.sort;
+    out = out.slice().sort((a, b) => s === 'size' ? sizeOf(b) - sizeOf(a)
+      : s === 'newest' ? String(b.modifiedTime).localeCompare(String(a.modifiedTime))
+        : s === 'oldest' ? String(a.modifiedTime).localeCompare(String(b.modifiedTime))
+          : coll.compare(a.name || '', b.name || ''));
+    return out;
+  },
+  where(f) {
+    if (f._sharedWithMe) { const o = f.owners && f.owners[0]; return `Dibagikan oleh ${o ? (o.displayName || o.emailAddress) : 'orang lain'}`; }
+    return Analysis.locationOf(f);
+  },
+
+  async loadShared() {
+    const st = this.st;
+    st.sharedLoading = true;
+    this.render();
+    try {
+      const list = await Drive.listAll({ q: `sharedWithMe = true and trashed = false and mimeType != '${FOLDER_MIME}'`, pageSize: 1000, fields: `nextPageToken,files(${FILE_FIELDS},quotaBytesUsed)` }, { max: 20000 });
+      st.sharedItems = list.map((f) => { decorate(f); f._sharedWithMe = true; return f; });
+    } catch (e) { toast(e.message, 'error'); st.shared = false; } finally { st.sharedLoading = false; this.render(); }
+  },
+
+  render() {
+    if (!this.st) this.reset();
+    const el = $('#view-files');
+    if (!el) return;
+    Tip.init();
+    if (!this.unsub) this.unsub = Analysis.on(() => { if (Views.current === 'files') this.render(); });
+    const st = this.st;
+    if (!Analysis.has() && !Analysis.running) Analysis.run().catch((e) => toast(e.message, 'error'));
+    const list = this.all();
+    const g = this.groups(list);
+    const rows = Analysis.has() ? this.shown(list) : [];
+    const sel = rows.filter((f) => st.sel.has(f.id));
+    const prog = Analysis.progress;
+    el.innerHTML = `<div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div><h1 class="text-xl font-extrabold tracking-tight">Semua File per Jenis</h1>
+          <p class="mt-1 text-sm text-slate-500 dark:text-zinc-400">Semua file di Drive <b>${esc(Auth.active)}</b> tanpa folder — kolom <b>Lokasi</b> menunjukkan folder tempat file berada.</p></div>
+        <div class="flex items-center gap-2">
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-600 dark:text-zinc-300">${switchToggle('shared', st.shared, 'data-shared')}<span>Termasuk "Dibagikan ke Saya"</span>${st.sharedLoading ? ic('loader-circle', 'size-3.5 spin') : ''}</label>
+          <button data-rescan class="${C.btnOutline}">${ic(Analysis.running ? 'loader-circle' : 'refresh-cw', `size-4 ${Analysis.running ? 'spin' : ''}`)}Muat Ulang</button>
+        </div>
+      </div>
+      <div class="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">${FILE_KINDS.map((k) => {
+        const on = st.kind === k.id;
+        const meta = TYPE_META[k.id] || TYPE_META.other;
+        return `<button data-kind="${k.id}" class="rounded-2xl border p-3 text-left transition ${on ? 'border-brand-500 bg-brand-50/70 ring-2 ring-brand-500/20 dark:bg-brand-950/30' : 'border-slate-200 bg-white hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700'}">
+          <span class="grid size-8 place-items-center rounded-lg ${meta.bg}">${ic(k.icon, `size-4 ${meta.color}`)}</span>
+          <span class="mt-2 block text-[13px] font-bold">${k.label}</span>
+          <span class="block text-lg font-extrabold tabular-nums">${Analysis.has() ? fmtNum(g[k.id].count) : '<span class="skeleton inline-block h-5 w-10"></span>'}</span>
+          <span class="block text-[11px] text-slate-500 dark:text-zinc-400">${Analysis.has() ? fmtSize(g[k.id].size) : k.sub}</span></button>`;
+      }).join('')}</div>
+      <div class="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div class="relative flex-1">${ic('search', 'pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400')}
+          <input id="fv-q" value="${esc(st.q)}" placeholder="Cari nama file atau nama folder…" class="${C.input} pl-9"></div>
+        <select id="fv-sort" class="${C.input} sm:w-48">${FILES_SORTS.map(([v, l]) => `<option value="${v}" ${st.sort === v ? 'selected' : ''}>Urut: ${l}</option>`).join('')}</select>
+      </div>
+      <div id="fv-list" class="mt-3">${!Analysis.has()
+        ? `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-3 size-7 spin text-brand-500')}Membaca seluruh file Drive…${prog && prog.n ? ` <b>${fmtNum(prog.n)}</b> item` : ''}</div>`
+        : this.tableHtml(rows)}</div>
+    </div>
+    ${sel.length ? `<div class="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 lg:pl-72"><div class="anim-in pointer-events-auto flex w-full max-w-2xl flex-wrap items-center gap-1.5 rounded-2xl border border-brand-200 bg-white/95 px-2.5 py-2 shadow-2xl backdrop-blur dark:border-brand-900 dark:bg-zinc-900/95">
+      <button data-fb="clear" class="${C.btnIcon} size-8" title="Batal pilih">${ic('x', 'size-4')}</button>
+      <span class="mr-auto text-sm font-semibold"><b class="text-brand-700 dark:text-brand-300">${sel.length}</b> file · ${fmtSize(sel.reduce((a, f) => a + sizeOf(f), 0))}</span>
+      <button data-fb="move" class="${C.btnGhost} px-2.5 py-1.5">${ic('folder-input', 'size-4')}<span class="hidden sm:inline">Pindahkan</span></button>
+      <button data-fb="transfer" class="${C.btnGhost} px-2.5 py-1.5">${ic('arrow-left-right', 'size-4')}<span class="hidden sm:inline">Drive lain</span></button>
+      <button data-fb="download" class="${C.btnGhost} px-2.5 py-1.5">${ic('download', 'size-4')}<span class="hidden sm:inline">Unduh</span></button>
+      <button data-fb="trash" class="${C.btnGhost} px-2.5 py-1.5 text-rose-600 dark:text-rose-400">${ic('trash-2', 'size-4')}<span class="hidden sm:inline">Sampah</span></button>
+    </div></div>` : ''}`;
+    this.bind(el, rows);
+  },
+
+  tableHtml(rows) {
+    const st = this.st;
+    if (!rows.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('inbox', 'mx-auto mb-2 size-7 text-slate-300')}Tidak ada file ${esc((FILE_KINDS.find((k) => k.id === st.kind) || {}).label || '')}${st.q ? ' yang cocok' : ''}.</div>`;
+    const show = rows.slice(0, st.limit);
+    const allOn = show.every((f) => st.sel.has(f.id));
+    return `<div class="${C.card} overflow-x-auto"><table class="w-full min-w-[760px] table-fixed text-sm">
+      <thead class="border-b border-slate-100 bg-slate-50/80 text-left text-xs text-slate-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400"><tr>
+        <th class="w-11 py-2.5 pl-4"><input type="checkbox" data-fall ${allOn ? 'checked' : ''} aria-label="Pilih semua"></th><th class="py-2.5">Nama</th><th class="w-[30%] py-2.5">Lokasi (folder)</th>
+        <th class="w-28 py-2.5">Diubah</th><th class="w-24 py-2.5 pr-3 text-right">Ukuran</th><th class="w-12"></th></tr></thead>
+      <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${show.map((f) => {
+        const meta = itemMeta(f);
+        const on = st.sel.has(f.id);
+        return `<tr data-fid="${esc(f.id)}" class="${on ? 'bg-brand-50/70 dark:bg-brand-950/30' : 'hover:bg-slate-50 dark:hover:bg-zinc-800/40'}">
+          <td class="py-2 pl-4"><input type="checkbox" data-fsel ${on ? 'checked' : ''} aria-label="Pilih"></td>
+          <td class="py-2 pr-2"><button data-fopen class="flex w-full min-w-0 items-center gap-3 text-left"><span class="grid size-8 shrink-0 place-items-center rounded-lg ${meta.bg}">${ic(meta.icon, `size-4 ${meta.color}`)}</span>
+            <span class="min-w-0"><span class="block truncate font-medium text-slate-800 dark:text-zinc-100" title="${esc(f.name)}">${esc(f.name)}</span><span class="block truncate text-[11px] text-slate-500">${esc(typeLabel(f))}</span></span></button></td>
+          <td class="py-2 pr-2"><button data-floc class="flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-sky-700 hover:bg-sky-50 dark:text-sky-300 dark:hover:bg-sky-500/10" title="Buka folder tempat file ini">${ic('folder-open', 'size-3.5 shrink-0')}<span class="truncate">${esc(this.where(f))}</span></button></td>
+          <td class="py-2 text-xs text-slate-500 dark:text-zinc-400">${fmtDate(f.modifiedTime)}</td>
+          <td class="py-2 pr-3 text-right text-xs tabular-nums text-slate-600 dark:text-zinc-300">${sizeOf(f) ? fmtSize(sizeOf(f)) : '—'}</td>
+          <td class="py-2 pr-2 text-right"><button data-fmenu class="grid size-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-zinc-800" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button></td></tr>`;
+      }).join('')}</tbody></table>
+      <div class="flex items-center justify-between border-t border-slate-100 px-4 py-2.5 text-xs text-slate-500 dark:border-zinc-800">
+        <span>Menampilkan ${fmtNum(show.length)} dari ${fmtNum(rows.length)} file · ${fmtSize(rows.reduce((a, f) => a + sizeOf(f), 0))}</span>
+        ${rows.length > show.length ? `<button data-fmore class="font-semibold text-brand-700 hover:underline dark:text-brand-300">Tampilkan lebih banyak</button>` : ''}</div></div>`;
+  },
+
+  byId(id) { return this.all().find((f) => f.id === id); },
+  selected() { return this.all().filter((f) => this.st.sel.has(f.id)); },
+  done(ids) { Analysis.markGone(ids); ids.forEach((id) => this.st.sel.delete(id)); if (this.st.sharedItems) this.st.sharedItems = this.st.sharedItems.filter((f) => !ids.includes(f.id)); this.render(); },
+
+  bind(el, rows) {
+    const st = this.st;
+    $$('[data-kind]', el).forEach((b) => { b.onclick = () => { st.kind = b.dataset.kind; st.limit = 200; st.sel.clear(); this.render(); }; });
+    const q = $('#fv-q', el);
+    q.oninput = debounce(() => { st.q = q.value; st.limit = 200; this.render(); const n = $('#fv-q'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 220);
+    $('#fv-sort', el).onchange = (e) => { st.sort = e.target.value; this.render(); };
+    $('[data-rescan]', el).onclick = () => { st.sharedItems = null; Analysis.run({ force: true }).catch((e) => toast(e.message, 'error')); if (st.shared) this.loadShared(); this.render(); };
+    const sw = $('[data-shared]', el);
+    if (sw) sw.onchange = () => { st.shared = sw.checked; if (st.shared && !st.sharedItems) this.loadShared(); else this.render(); };
+    const more = $('[data-fmore]', el);
+    if (more) more.onclick = () => { st.limit += 300; this.render(); };
+    const all = $('[data-fall]', el);
+    if (all) all.onchange = () => { rows.slice(0, st.limit).forEach((f) => (all.checked ? st.sel.add(f.id) : st.sel.delete(f.id))); this.render(); };
+    $$('[data-fid]', el).forEach((tr) => {
+      const f = this.byId(tr.dataset.fid);
+      if (!f) return;
+      $('[data-fsel]', tr).onchange = (e) => { if (e.target.checked) st.sel.add(f.id); else st.sel.delete(f.id); this.render(); };
+      $('[data-fopen]', tr).onclick = () => Preview.open(f);
+      $('[data-floc]', tr).onclick = () => { Views.show('explorer'); Explorer.openLocation(f); };
+      $('[data-fmenu]', tr).onclick = (e) => openMenu(e.currentTarget, [
+        { label: 'Pratinjau', icon: 'eye', onClick: () => Preview.open(f) },
+        { label: 'Buka folder lokasinya', icon: 'folder-open', onClick: () => { Views.show('explorer'); Explorer.openLocation(f); } },
+        { label: 'Buka di Google Drive', icon: 'external-link', onClick: () => window.open(driveLink(f, Auth.active), '_blank', 'noopener') },
+        { label: 'Pindahkan ke folder…', icon: 'folder-input', onClick: () => this.move([f]) },
+        { label: 'Salin / pindah ke Drive lain…', icon: 'arrow-left-right', onClick: () => this.transfer([f]) },
+        { label: 'Unduh', icon: 'download', onClick: () => Downloader.download(f) },
+        { label: 'Pindahkan ke Sampah', icon: 'trash-2', danger: true, onClick: () => this.trash([f]) }
+      ]);
+    });
+    const bar = el.querySelector('[data-fb]') && el.querySelector('[data-fb]').parentElement;
+    if (bar) bar.onclick = (e) => {
+      const b = e.target.closest('[data-fb]');
+      if (!b) return;
+      const items = this.selected();
+      if (b.dataset.fb === 'clear') { st.sel.clear(); this.render(); }
+      if (b.dataset.fb === 'move') this.move(items);
+      if (b.dataset.fb === 'transfer') this.transfer(items);
+      if (b.dataset.fb === 'download') Downloader.downloadMany(items);
+      if (b.dataset.fb === 'trash') this.trash(items);
+    };
+  },
+
+  async move(items) {
+    items = items.filter((f) => !f._sharedWithMe || (f.capabilities && f.capabilities.canMoveItemWithinDrive));
+    if (!items.length) return;
+    const dest = await FolderPicker.open({ title: items.length > 1 ? `Pindahkan ${items.length} file ke…` : `Pindahkan "${items[0].name}" ke…`, confirmText: 'Pindahkan ke Sini' });
+    if (!dest) return;
+    await Actions.relocate(items.map((item) => ({ item, dest, mode: 'move', from: 'Semua File' })), LogQ.newBatch('M'), 'Memindahkan');
+    items.forEach((f) => { f.parents = [dest.id]; });
+    if (Analysis.data && !Analysis.data.folderById.has(dest.id) && dest.id !== Analysis.data.rootId) Analysis.data.folderById.set(dest.id, { id: dest.id, name: dest.name, parents: [] });
+    this.st.sel.clear();
+    this.render();
+  },
+  async transfer(items) {
+    const r = await TransferUI.open(items, { from: Auth.active, fromLabel: 'Semua File' });
+    if (r && r.moved && r.moved.length) this.done(r.moved);
+  },
+  async trash(items) {
+    const ids = await DataOps.trash(items, { from: 'Semua File', confirm: true });
+    if (ids && ids.length) this.done(ids);
+  }
+};
+
+/* =====================================================================
+ *  33. BERSIHKAN GMAIL — lihat pesan masuk, lampiran, pengirim teratas;
+ *  arsipkan / tandai dibaca / buang ke Sampah; simpan lampiran ke Drive.
+ *  Izin: gmail.modify (diminta terpisah). Hapus permanen tidak tersedia:
+ *  Gmail menghapus isi Sampah otomatis setelah 30 hari.
+ * ===================================================================== */
+const MAIL_FILTERS = [
+  { id: 'inbox', label: 'Kotak Masuk', icon: 'inbox', q: 'in:inbox' },
+  { id: 'unread', label: 'Belum dibaca', icon: 'mail', q: 'is:unread' },
+  { id: 'bigatt', label: 'Lampiran > 5 MB', icon: 'paperclip', q: 'has:attachment larger:5M' },
+  { id: 'att', label: 'Semua berlampiran', icon: 'paperclip', q: 'has:attachment' },
+  { id: 'promo', label: 'Promosi', icon: 'tag', q: 'category:promotions' },
+  { id: 'social', label: 'Sosial', icon: 'users', q: 'category:social' },
+  { id: 'updates', label: 'Pembaruan', icon: 'bell', q: 'category:updates' },
+  { id: 'old', label: 'Lebih dari 1 tahun', icon: 'calendar-clock', q: 'older_than:1y' },
+  { id: 'oldunread', label: 'Belum dibaca > 6 bulan', icon: 'mail-question', q: 'is:unread older_than:6m' },
+  { id: 'spam', label: 'Spam', icon: 'shield-alert', q: 'in:spam' },
+  { id: 'all', label: 'Semua email', icon: 'mails', q: '' }
+];
+const MAIL_LABELS = [
+  ['INBOX', 'Kotak Masuk', 'inbox'], ['CATEGORY_PROMOTIONS', 'Promosi', 'tag'], ['CATEGORY_SOCIAL', 'Sosial', 'users'],
+  ['CATEGORY_UPDATES', 'Pembaruan', 'bell'], ['SPAM', 'Spam', 'shield-alert'], ['TRASH', 'Sampah', 'trash-2']
+];
+const ATT_FIELDS = 'id,threadId,payload(filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size),parts(partId,filename,mimeType,body(attachmentId,size)))))';
+
+const Gmail = {
+  async req(path, { method = 'GET', query = {}, body, email = Auth.active } = {}) {
+    const url = new URL(GMAIL_API + path);
+    Object.entries(query).forEach(([k, v]) => { if (Array.isArray(v)) v.forEach((x) => url.searchParams.append(k, x)); else if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, v); });
+    try {
+      const r = await gfetch(url.toString(), { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined }, { email });
+      if (r.status === 204) return null;
+      const t = await r.text();
+      return t ? JSON.parse(t) : null;
+    } catch (e) {
+      const msg = String((e.details && e.details.error && e.details.error.message) || e.message || '');
+      if (e.status === 403 && /scope|insufficient/i.test(`${e.reason} ${msg}`)) { e.code = 'noScope'; e.message = 'Izin Gmail belum diberikan untuk akun ini. Klik "Hubungkan Gmail".'; }
+      else if (e.status === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(`${e.reason} ${msg}`)) { e.code = 'apiOff'; e.message = 'Gmail API belum diaktifkan di project Google Cloud Anda. Buka console.cloud.google.com → APIs & Services → Library → Gmail API → Enable.'; }
+      throw e;
+    }
+  },
+  header(m, name) { const h = ((m.payload && m.payload.headers) || []).find((x) => x.name.toLowerCase() === name.toLowerCase()); return h ? h.value : ''; },
+  parseFrom(v) {
+    const m = String(v || '').match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+    return m ? { name: m[1].trim() || m[2], email: m[2].toLowerCase() } : { name: String(v || '(tanpa pengirim)'), email: String(v || '').toLowerCase() };
+  },
+  decode(data) {
+    const b64 = String(data || '').replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(b64 + '==='.slice((b64.length + 3) % 4));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  },
+  attachmentsOf(msg) {
+    const out = [];
+    const walk = (p) => {
+      if (!p) return;
+      if (p.filename && p.body && p.body.attachmentId) out.push({ msgId: msg.id, threadId: msg.threadId, partId: p.partId || '', name: p.filename, mimeType: p.mimeType || 'application/octet-stream', size: Number(p.body.size) || 0, attId: p.body.attachmentId });
+      (p.parts || []).forEach(walk);
+    };
+    walk(msg.payload);
+    return out;
+  },
+  async attachmentBlob(a) {
+    const r = await this.req(`/messages/${encodeURIComponent(a.msgId)}/attachments/${encodeURIComponent(a.attId)}`);
+    return new Blob([this.decode(r.data)], { type: a.mimeType });
+  },
+  /** Hentikan bila ada galat izin / API mati; galat per-pesan lainnya dilewati. */
+  fatal(results) { const f = (results || []).find((r) => r && !r.ok && r.error && r.error.code); if (f) throw f.error; },
+  link(email, threadId) { return `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(email)}#all/${encodeURIComponent(threadId)}`; }
+};
+
+const MailView = {
+  st: null,
+  reset() {
+    this.st = { email: Auth.active, phase: Auth.hasScope(Auth.active, GMAIL_SCOPE) ? 'loading' : 'connect', err: '', profile: null, labels: {}, filter: 'inbox', search: '', tab: 'messages',
+      list: [], next: null, est: 0, loading: false, sel: new Set(), allMode: false, att: null, senders: null, token: 0 };
+  },
+  q() { const f = MAIL_FILTERS.find((x) => x.id === this.st.filter) || MAIL_FILTERS[0]; return [f.q, this.st.search.trim()].filter(Boolean).join(' '); },
+
+  render() {
+    if (!this.st || this.st.email !== Auth.active) this.reset();
+    const el = $('#view-mail');
+    if (!el) return;
+    Tip.init();
+    const st = this.st;
+    if (st.phase === 'loading' && !st.profile && !st.loading) this.boot();
+    const qp = quotaParts(X.quota);
+    el.innerHTML = `<div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div><h1 class="text-xl font-extrabold tracking-tight">Bersihkan Gmail</h1>
+          <p class="mt-1 text-sm text-slate-500 dark:text-zinc-400">Kotak masuk <b>${esc(Auth.active)}</b>${qp ? ` · Gmail &amp; Google Foto memakai <b>${fmtSize(qp.other)}</b> dari penyimpanan akun ini` : ''}.</p></div>
+        ${st.phase === 'ready' ? `<div class="flex gap-2"><a class="${C.btnOutline}" target="_blank" rel="noopener" href="https://mail.google.com/mail/u/?authuser=${encodeURIComponent(Auth.active)}">${ic('external-link', 'size-4')}Buka Gmail</a>
+          <button data-mrefresh class="${C.btnOutline}">${ic('refresh-cw', 'size-4')}Muat Ulang</button></div>` : ''}
+      </div>
+      <div class="mt-5">${st.phase === 'connect' || st.phase === 'error' ? this.connectHtml() : st.phase === 'loading' ? `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-3 size-7 spin text-brand-500')}Membuka Gmail…</div>` : this.mainHtml()}</div>
+    </div>${this.bulkHtml()}`;
+    this.bind(el);
+  },
+
+  connectHtml() {
+    const st = this.st;
+    return `<div class="${C.card} mx-auto max-w-2xl p-6 text-center">
+      <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-rose-50 text-rose-600 dark:bg-rose-500/10 dark:text-rose-300">${ic('mail', 'size-7')}</div>
+      <h2 class="mt-3 text-lg font-bold">Hubungkan Gmail ${esc(Auth.active)}</h2>
+      <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-zinc-400">DriveTidy Pro meminta izin <b>baca &amp; kelola email</b> (gmail.modify) untuk menampilkan pesan &amp; lampiran, lalu mengarsipkan atau membuangnya ke Sampah. Email tidak pernah dikirim atau disimpan di luar akun Anda.</p>
+      ${st.err ? `<div class="mx-auto mt-4 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.err)}</div>` : ''}
+      <button data-mconnect class="${C.btnPrimary} mt-5">${ic('plug', 'size-4')}Hubungkan Gmail</button>
+      <details class="mx-auto mt-5 max-w-md text-left text-xs text-slate-500 dark:text-zinc-400"><summary class="cursor-pointer font-semibold">Gagal / muncul error? Cek pengaturan Google Cloud</summary>
+        <ol class="mt-2 list-decimal space-y-1 pl-5"><li>console.cloud.google.com → <b>APIs &amp; Services → Library</b> → cari <b>Gmail API</b> → <b>Enable</b>.</li>
+        <li><b>Google Auth Platform → Data Access</b> → Add or remove scopes → centang <code>.../auth/gmail.modify</code> → Save.</li>
+        <li>Akun sekolah (belajar.id) bisa diblokir admin untuk akses Gmail aplikasi pihak ketiga — gunakan akun Gmail pribadi bila begitu.</li></ol></details>
+    </div>`;
+  },
+
+  mainHtml() {
+    const st = this.st;
+    const L = st.labels;
+    const p = st.profile || {};
+    const kpi = (icon, label, val, sub = '') => `<div class="${C.card} p-3.5"><div class="flex items-center gap-2 text-xs font-semibold text-slate-500 dark:text-zinc-400">${ic(icon, 'size-4')}${label}</div><div class="mt-1 text-xl font-extrabold tabular-nums">${val}</div>${sub ? `<div class="text-[11px] text-slate-500">${sub}</div>` : ''}</div>`;
+    return `<div class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+        ${kpi('mails', 'Total pesan', fmtNum(p.messagesTotal), `${fmtNum(p.threadsTotal)} percakapan`)}
+        ${MAIL_LABELS.map(([id, label, icon]) => { const l = L[id]; return kpi(icon, label, l ? fmtNum(l.messagesTotal) : '—', l && l.messagesUnread ? `${fmtNum(l.messagesUnread)} belum dibaca` : ''); }).join('')}
+      </div>
+      <div class="no-scrollbar -mx-1 mt-4 flex gap-1.5 overflow-x-auto px-1 pb-1 lg:flex-wrap">${MAIL_FILTERS.map((f) => `<button data-mfilter="${f.id}" class="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${st.filter === f.id ? 'border-brand-500 bg-brand-600 text-white' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300'}">${ic(f.icon, 'size-3.5')}${f.label}</button>`).join('')}</div>
+      <form data-msearch class="mt-3 flex flex-col gap-2 sm:flex-row"><div class="relative flex-1">${ic('search', 'pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400')}
+        <input name="q" value="${esc(st.search)}" placeholder="Cari: nama pengirim, from:toko@contoh.com, subject:tagihan, before:2024/01/01…" class="${C.input} pl-9"></div>
+        <button class="${C.btnOutline}">${ic('search', 'size-4')}Cari</button></form>
+      <div class="mt-4 flex gap-1 border-b border-slate-200 dark:border-zinc-800">${[['messages', 'Pesan', 'mail'], ['attachments', 'Lampiran (file)', 'paperclip'], ['senders', 'Pengirim teratas', 'users']].map(([id, l, i]) => `<button data-mtab="${id}" class="-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-semibold ${st.tab === id ? 'border-brand-600 text-brand-700 dark:text-brand-300' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-zinc-100'}">${ic(i, 'size-4')}${l}</button>`).join('')}</div>
+      <div class="mt-3">${st.tab === 'messages' ? this.listHtml() : st.tab === 'attachments' ? this.attHtml() : this.sendersHtml()}</div>`;
+  },
+
+  listHtml() {
+    const st = this.st;
+    if (st.err) return `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(st.err)}</div>`;
+    if (st.loading && !st.list.length) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-2 size-6 spin text-brand-500')}Memuat pesan…</div>`;
+    if (!st.list.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('mail-check', 'mx-auto mb-2 size-8 text-emerald-500')}Tidak ada pesan untuk filter ini. Bersih!</div>`;
+    const allOn = st.list.every((m) => st.sel.has(m.id));
+    return `<div class="${C.card} overflow-hidden">
+      <div class="flex flex-wrap items-center gap-2 border-b border-slate-100 bg-slate-50/80 px-4 py-2 text-xs text-slate-500 dark:border-zinc-800 dark:bg-zinc-900/60">
+        <label class="flex items-center gap-2 font-semibold"><input type="checkbox" data-mall ${allOn ? 'checked' : ''}>Pilih halaman ini</label>
+        <span>· ${fmtNum(st.list.length)} dimuat dari ±${fmtNum(Math.max(st.est, st.list.length))} pesan</span>
+        ${st.est > st.list.length || st.next ? `<button data-mallq class="ml-auto font-semibold text-brand-700 hover:underline dark:text-brand-300">${st.allMode ? `Semua ±${fmtNum(st.sel.size)} hasil terpilih` : `Pilih semua hasil (±${fmtNum(st.est)})`}</button>` : ''}
+      </div>
+      <ul class="divide-y divide-slate-100 dark:divide-zinc-800">${st.list.map((m) => {
+        const on = st.sel.has(m.id);
+        const unread = (m.labelIds || []).includes('UNREAD');
+        return `<li data-mid="${esc(m.id)}" class="flex items-start gap-3 px-4 py-2.5 ${on ? 'bg-brand-50/70 dark:bg-brand-950/30' : 'hover:bg-slate-50 dark:hover:bg-zinc-800/40'}">
+          <input type="checkbox" data-msel class="mt-1" ${on ? 'checked' : ''} aria-label="Pilih">
+          <div class="min-w-0 flex-1"><div class="flex items-center gap-2"><span class="truncate text-sm ${unread ? 'font-bold' : 'font-medium'}">${esc(m.from.name)}</span><span class="hidden truncate text-xs text-slate-400 sm:inline">${esc(m.from.email)}</span>
+            <span class="ml-auto shrink-0 text-xs text-slate-500">${m.date ? fmtDate(m.date) : ''}</span></div>
+            <div class="truncate text-[13px] ${unread ? 'font-semibold text-slate-800 dark:text-zinc-100' : 'text-slate-700 dark:text-zinc-300'}">${m.hasAtt ? ic('paperclip', 'mr-1 inline size-3.5 text-slate-400') : ''}${esc(m.subject || '(tanpa subjek)')}</div>
+            <div class="truncate text-xs text-slate-500 dark:text-zinc-400">${esc(m.snippet)}</div></div>
+          <div class="flex shrink-0 flex-col items-end gap-1"><span class="text-xs font-semibold tabular-nums text-slate-600 dark:text-zinc-300">${fmtSize(m.size)}</span>
+            <a href="${Gmail.link(Auth.active, m.threadId)}" target="_blank" rel="noopener" class="text-[11px] font-semibold text-brand-700 hover:underline dark:text-brand-300">Buka</a></div></li>`;
+      }).join('')}</ul>
+      ${st.next ? `<div class="border-t border-slate-100 p-2 text-center dark:border-zinc-800"><button data-mmore class="${C.btnGhost} text-xs" ${st.loading ? 'disabled' : ''}>${ic(st.loading ? 'loader-circle' : 'chevrons-down', `size-4 ${st.loading ? 'spin' : ''}`)}Muat 50 pesan lagi</button></div>` : ''}</div>`;
+  },
+
+  attHtml() {
+    const st = this.st;
+    const a = st.att;
+    if (!a || (a.loading && !a.items.length)) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-2 size-6 spin text-brand-500')}Mengumpulkan lampiran…${a && a.scanned ? ` ${fmtNum(a.scanned)} email diperiksa` : ''}</div>`;
+    if (a.err) return `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(a.err)}</div>`;
+    if (!a.items.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('paperclip', 'mx-auto mb-2 size-8 text-slate-300')}Tidak ada lampiran pada filter ini.</div>`;
+    const total = a.items.reduce((s, x) => s + x.size, 0);
+    const selN = a.items.filter((x) => a.sel.has(x.key));
+    return `<div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-500"><label class="flex items-center gap-2 font-semibold"><input type="checkbox" data-aall ${selN.length === a.items.length ? 'checked' : ''}>Pilih semua</label>
+        <span>· ${fmtNum(a.items.length)} lampiran · ${fmtSize(total)} dari ${fmtNum(a.scanned)} email</span>
+        ${selN.length ? `<span class="ml-auto flex flex-wrap gap-1.5"><button data-asave class="${C.btnOutline} px-2.5 py-1 text-xs">${ic('hard-drive-upload', 'size-3.5')}Simpan ${selN.length} ke Drive</button>
+          <button data-asavetrash class="${C.btnPrimary} px-2.5 py-1 text-xs">${ic('archive-restore', 'size-3.5')}Pindahkan ke Drive + buang emailnya</button></span>` : ''}</div>
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">${a.items.map((x) => {
+        const meta = itemMeta(decorate({ id: x.key, name: x.name, mimeType: x.mimeType }));
+        const on = a.sel.has(x.key);
+        const m = st.msgById.get(x.msgId);
+        return `<div data-akey="${esc(x.key)}" class="flex items-start gap-3 rounded-2xl border p-3 ${on ? 'border-brand-500 bg-brand-50/60 dark:bg-brand-950/30' : 'border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'}">
+          <input type="checkbox" data-asel class="mt-1" ${on ? 'checked' : ''}><span class="grid size-9 shrink-0 place-items-center rounded-lg ${meta.bg}">${ic(meta.icon, `size-4 ${meta.color}`)}</span>
+          <div class="min-w-0 flex-1"><div class="truncate text-sm font-semibold" title="${esc(x.name)}">${esc(x.name)}</div>
+            <div class="truncate text-[11px] text-slate-500">${fmtSize(x.size)} · ${m ? esc(m.from.name) : ''}${m && m.date ? ` · ${fmtDate(m.date)}` : ''}</div>
+            <div class="truncate text-[11px] text-slate-400">${m ? esc(m.subject || '(tanpa subjek)') : ''}</div>
+            <div class="mt-1.5 flex flex-wrap gap-1 whitespace-nowrap"><button data-adl class="${C.btnGhost} px-2 py-1 text-[11px]">${ic('download', 'size-3.5')}Unduh</button><button data-a1save class="${C.btnGhost} px-2 py-1 text-[11px]">${ic('hard-drive-upload', 'size-3.5')}Ke Drive</button>
+              ${m ? `<a href="${Gmail.link(Auth.active, m.threadId)}" target="_blank" rel="noopener" class="${C.btnGhost} px-2 py-1 text-[11px]">${ic('mail', 'size-3.5')}Email</a>` : ''}</div></div></div>`;
+      }).join('')}</div>
+      ${a.next ? `<div class="mt-3 text-center"><button data-amore class="${C.btnGhost} text-xs" ${a.loading ? 'disabled' : ''}>${ic(a.loading ? 'loader-circle' : 'chevrons-down', `size-4 ${a.loading ? 'spin' : ''}`)}Periksa 40 email lagi</button></div>` : ''}`;
+  },
+
+  sendersHtml() {
+    const st = this.st;
+    const s = st.senders;
+    if (!s || s.loading) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-2 size-6 spin text-brand-500')}Menghitung pengirim dari hingga 500 email terbaru…${s && s.n ? ` ${fmtNum(s.n)}` : ''}</div>`;
+    if (!s.rows.length) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">Tidak ada data pengirim.</div>`;
+    const max = s.rows[0].count;
+    return `<div class="${C.card} overflow-hidden"><div class="border-b border-slate-100 px-4 py-2 text-xs text-slate-500 dark:border-zinc-800">Dari ${fmtNum(s.n)} email terbaru pada filter ini. Klik pengirim untuk melihat &amp; membersihkan semua emailnya.</div>
+      <ul class="divide-y divide-slate-100 dark:divide-zinc-800">${s.rows.slice(0, 40).map((r) => `<li><button data-sender="${esc(r.email)}" class="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-zinc-800/40">
+        <span class="min-w-0 flex-1"><span class="block truncate text-sm font-semibold">${esc(r.name)}</span><span class="block truncate text-xs text-slate-500">${esc(r.email)}</span>
+          <span class="mt-1 block h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800"><span class="block h-full rounded-full" style="width:${Math.max(3, (r.count / max) * 100)}%;background:var(--viz-1)"></span></span></span>
+        <span class="shrink-0 text-right"><b class="block text-sm tabular-nums">${fmtNum(r.count)}</b><span class="text-[11px] text-slate-500">${fmtSize(r.size)}</span></span>${ic('chevron-right', 'size-4 text-slate-400')}</button></li>`).join('')}</ul></div>`;
+  },
+
+  bulkHtml() {
+    const st = this.st;
+    if (!st || st.phase !== 'ready' || st.tab !== 'messages' || !st.sel.size) return '';
+    const size = st.list.filter((m) => st.sel.has(m.id)).reduce((a, m) => a + m.size, 0);
+    return `<div class="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 lg:pl-72"><div data-mbulk class="anim-in pointer-events-auto flex w-full max-w-2xl flex-wrap items-center gap-1.5 rounded-2xl border border-brand-200 bg-white/95 px-2.5 py-2 shadow-2xl backdrop-blur dark:border-brand-900 dark:bg-zinc-900/95">
+      <button data-mb="clear" class="${C.btnIcon} size-8" title="Batal pilih">${ic('x', 'size-4')}</button>
+      <span class="mr-auto text-sm font-semibold"><b class="text-brand-700 dark:text-brand-300">${fmtNum(st.sel.size)}</b> email${size && !st.allMode ? ` · ${fmtSize(size)}` : ''}</span>
+      <button data-mb="archive" class="${C.btnGhost} px-2.5 py-1.5">${ic('archive', 'size-4')}<span class="hidden sm:inline">Arsipkan</span></button>
+      <button data-mb="read" class="${C.btnGhost} px-2.5 py-1.5">${ic('mail-open', 'size-4')}<span class="hidden sm:inline">Tandai dibaca</span></button>
+      <button data-mb="trash" class="${C.btnGhost} px-2.5 py-1.5 text-rose-600 dark:text-rose-400">${ic('trash-2', 'size-4')}<span class="hidden sm:inline">Buang ke Sampah</span></button></div></div>`;
+  },
+
+  async boot() {
+    const st = this.st;
+    st.loading = true;
+    try {
+      st.profile = await Gmail.req('/profile');
+      const L = {};
+      await Promise.all(MAIL_LABELS.map(([id]) => Gmail.req(`/labels/${id}`).then((l) => { L[id] = l; }).catch(() => {})));
+      st.labels = L;
+      st.phase = 'ready';
+      st.loading = false;
+      this.loadList(true);
+    } catch (e) {
+      st.loading = false;
+      st.phase = e.code === 'noScope' ? 'connect' : 'error';
+      st.err = e.message;
+      if (Views.current === 'mail') this.render();
+    }
+  },
+
+  async connect() {
+    const st = this.st;
+    try {
+      await Auth.grant(GMAIL_SCOPE, Auth.active);
+      this.reset();
+      this.render();
+    } catch (e) { st.err = e.message; st.phase = 'connect'; this.render(); }
+  },
+
+  async fetchMeta(ids) {
+    const out = [];
+    const res = await runChunked(ids, async (m) => {
+      {
+        const r = await Gmail.req(`/messages/${encodeURIComponent(m.id)}`, { query: { format: 'metadata', metadataHeaders: ['From', 'Subject', 'Date'], fields: 'id,threadId,labelIds,snippet,sizeEstimate,internalDate,payload(mimeType,headers)' } });
+        out.push({ id: r.id, threadId: r.threadId, labelIds: r.labelIds || [], snippet: r.snippet || '', size: Number(r.sizeEstimate) || 0, date: r.internalDate ? new Date(Number(r.internalDate)).toISOString() : '', from: Gmail.parseFrom(Gmail.header(r, 'From')), subject: Gmail.header(r, 'Subject'), hasAtt: /multipart\/mixed/i.test((r.payload && r.payload.mimeType) || '') });
+      }
+    }, { chunkSize: 10, pauseMs: 60 });
+    Gmail.fatal(res);
+    const order = new Map(ids.map((m, i) => [m.id, i]));
+    return out.sort((a, b) => order.get(a.id) - order.get(b.id));
+  },
+
+  async loadList(fresh = false) {
+    const st = this.st;
+    const token = fresh ? ++st.token : st.token;
+    if (fresh) { st.list = []; st.next = null; st.sel.clear(); st.allMode = false; st.err = ''; st.att = null; st.senders = null; st.msgById = new Map(); }
+    st.loading = true;
+    if (Views.current === 'mail') this.render();
+    try {
+      const r = await Gmail.req('/messages', { query: { q: this.q(), maxResults: 50, pageToken: fresh ? '' : st.next, includeSpamTrash: st.filter === 'spam' ? 'true' : '' } });
+      if (token !== st.token) return;
+      const metas = await this.fetchMeta(r.messages || []);
+      if (token !== st.token) return;
+      st.list.push(...metas);
+      metas.forEach((m) => st.msgById.set(m.id, m));
+      st.next = r.nextPageToken || null;
+      st.est = Number(r.resultSizeEstimate) || st.list.length;
+    } catch (e) { if (token === st.token) st.err = e.message; }
+    if (token !== st.token) return;
+    st.loading = false;
+    if (Views.current === 'mail') this.render();
+  },
+
+  async allIds() {
+    const ids = [];
+    let pageToken = '';
+    do {
+      const r = await Gmail.req('/messages', { query: { q: this.q(), maxResults: 500, pageToken, includeSpamTrash: this.st.filter === 'spam' ? 'true' : '', fields: 'nextPageToken,messages(id)' } });
+      (r.messages || []).forEach((m) => ids.push(m.id));
+      pageToken = r.nextPageToken || '';
+    } while (pageToken && ids.length < 5000);
+    return ids;
+  },
+
+  async loadAtt(more = false) {
+    const st = this.st;
+    const token = st.token;
+    if (!more || !st.att) st.att = { items: [], sel: new Set(), next: '', scanned: 0, loading: true, err: '' };
+    const a = st.att;
+    a.loading = true;
+    this.render();
+    try {
+      const q = [this.q(), 'has:attachment'].filter(Boolean).join(' ');
+      const r = await Gmail.req('/messages', { query: { q, maxResults: 40, pageToken: a.next || '', includeSpamTrash: st.filter === 'spam' ? 'true' : '' } });
+      const ids = r.messages || [];
+      const missing = ids.filter((m) => !st.msgById.has(m.id));
+      (await this.fetchMeta(missing)).forEach((m) => st.msgById.set(m.id, m));
+      Gmail.fatal(await runChunked(ids, async (m) => {
+        const full = await Gmail.req(`/messages/${encodeURIComponent(m.id)}`, { query: { format: 'full', fields: ATT_FIELDS } });
+        Gmail.attachmentsOf(full).forEach((x) => { x.key = `${x.msgId}:${x.partId}:${x.attId.slice(-12)}`; a.items.push(x); });
+      }, { chunkSize: 8, pauseMs: 60 }));
+      if (token !== st.token) return;
+      a.scanned += ids.length;
+      a.next = r.nextPageToken || '';
+      a.items.sort((x, y) => y.size - x.size);
+    } catch (e) { a.err = e.message; }
+    a.loading = false;
+    if (Views.current === 'mail') this.render();
+  },
+
+  async loadSenders() {
+    const st = this.st;
+    st.senders = { loading: true, n: 0, rows: [] };
+    this.render();
+    try {
+      const ids = [];
+      let pageToken = '';
+      do {
+        const r = await Gmail.req('/messages', { query: { q: this.q(), maxResults: 500, pageToken, fields: 'nextPageToken,messages(id)' } });
+        (r.messages || []).forEach((m) => ids.push(m));
+        pageToken = r.nextPageToken || '';
+      } while (pageToken && ids.length < 500);
+      const need = ids.slice(0, 500).filter((m) => !st.msgById.has(m.id));
+      const metas = await this.fetchMeta(need);
+      metas.forEach((m) => st.msgById.set(m.id, m));
+      const map = new Map();
+      ids.slice(0, 500).forEach(({ id }) => {
+        const m = st.msgById.get(id);
+        if (!m) return;
+        const k = m.from.email;
+        const g = map.get(k) || { email: k, name: m.from.name, count: 0, size: 0 };
+        g.count++; g.size += m.size;
+        map.set(k, g);
+      });
+      st.senders = { loading: false, n: ids.slice(0, 500).length, rows: [...map.values()].sort((a, b) => b.count - a.count || b.size - a.size) };
+    } catch (e) { st.senders = { loading: false, n: 0, rows: [] }; toast(e.message, 'error'); }
+    if (Views.current === 'mail') this.render();
+  },
+
+  bind(el) {
+    const st = this.st;
+    const c = $('[data-mconnect]', el);
+    if (c) c.onclick = () => this.connect();
+    const rf = $('[data-mrefresh]', el);
+    if (rf) rf.onclick = () => { this.reset(); this.render(); };
+    if (st.phase !== 'ready') return;
+    $$('[data-mfilter]', el).forEach((b) => { b.onclick = () => { st.filter = b.dataset.mfilter; this.refreshTab(); }; });
+    $('[data-msearch]', el).onsubmit = (e) => { e.preventDefault(); st.search = new FormData(e.target).get('q') || ''; this.refreshTab(); };
+    $$('[data-mtab]', el).forEach((b) => { b.onclick = () => { st.tab = b.dataset.mtab; if (st.tab === 'attachments' && !st.att) this.loadAtt(); else if (st.tab === 'senders' && !st.senders) this.loadSenders(); else this.render(); }; });
+    const more = $('[data-mmore]', el);
+    if (more) more.onclick = () => this.loadList(false);
+    const all = $('[data-mall]', el);
+    if (all) all.onchange = () => { st.allMode = false; st.list.forEach((m) => (all.checked ? st.sel.add(m.id) : st.sel.delete(m.id))); this.render(); };
+    const allq = $('[data-mallq]', el);
+    if (allq) allq.onclick = async () => { const t = toast('Mengumpulkan semua hasil…', 'loading'); try { const ids = await this.allIds(); st.sel = new Set(ids); st.allMode = true; } catch (e) { toast(e.message, 'error'); } t.close(); this.render(); };
+    $$('[data-mid]', el).forEach((li) => { $('[data-msel]', li).onchange = (e) => { st.allMode = false; if (e.target.checked) st.sel.add(li.dataset.mid); else st.sel.delete(li.dataset.mid); this.render(); }; });
+    const bar = $('[data-mbulk]', document);
+    if (bar) bar.onclick = (e) => { const b = e.target.closest('[data-mb]'); if (!b) return; if (b.dataset.mb === 'clear') { st.sel.clear(); st.allMode = false; this.render(); } else this.act(b.dataset.mb, [...st.sel]); };
+    $$('[data-sender]', el).forEach((b) => { b.onclick = () => { st.search = `from:${b.dataset.sender}`; st.tab = 'messages'; this.loadList(true); }; });
+    // Lampiran
+    const a = st.att;
+    if (a) {
+      const aall = $('[data-aall]', el);
+      if (aall) aall.onchange = () => { a.items.forEach((x) => (aall.checked ? a.sel.add(x.key) : a.sel.delete(x.key))); this.render(); };
+      const amore = $('[data-amore]', el);
+      if (amore) amore.onclick = () => this.loadAtt(true);
+      $$('[data-akey]', el).forEach((card) => {
+        const x = a.items.find((i) => i.key === card.dataset.akey);
+        $('[data-asel]', card).onchange = (e) => { if (e.target.checked) a.sel.add(x.key); else a.sel.delete(x.key); this.render(); };
+        $('[data-adl]', card).onclick = () => this.download(x);
+        $('[data-a1save]', card).onclick = () => this.saveToDrive([x], false);
+      });
+      const sv = $('[data-asave]', el);
+      if (sv) sv.onclick = () => this.saveToDrive(a.items.filter((x) => a.sel.has(x.key)), false);
+      const svt = $('[data-asavetrash]', el);
+      if (svt) svt.onclick = () => this.saveToDrive(a.items.filter((x) => a.sel.has(x.key)), true);
+    }
+  },
+  refreshTab() {
+    const st = this.st;
+    st.att = null; st.senders = null;
+    this.loadList(true);
+    if (st.tab === 'attachments') this.loadAtt();
+    if (st.tab === 'senders') this.loadSenders();
+  },
+
+  async act(kind, ids) {
+    const st = this.st;
+    if (!ids.length) return;
+    const meta = { archive: ['Arsipkan', 'diarsipkan', 'archive'], read: ['Tandai dibaca', 'ditandai dibaca', 'mail-open'], trash: ['Buang ke Sampah', 'dibuang ke Sampah Gmail', 'trash-2'] }[kind];
+    if ((kind === 'trash' || ids.length > 50) && !(await confirmDialog({
+      title: `${meta[0]} ${fmtNum(ids.length)} email?`, icon: meta[2], danger: kind === 'trash',
+      message: kind === 'trash' ? 'Email masuk ke <b>Sampah Gmail</b> dan dihapus otomatis oleh Google setelah 30 hari (ruang penyimpanan lega setelah itu, atau segera bila Anda klik "Kosongkan Sampah" di Gmail). Selama 30 hari masih bisa dikembalikan.' : `${fmtNum(ids.length)} email akan ${meta[1]}.`,
+      confirmText: meta[0]
+    }))) return;
+    Busy.begin('Membersihkan Gmail');
+    const t = toast(`${meta[0]} ${fmtNum(ids.length)} email…`, 'loading');
+    const done = [];
+    const wasUnread = new Set(st.list.filter((m) => (m.labelIds || []).includes('UNREAD')).map((m) => m.id));
+    try {
+      if (kind === 'trash') {
+        Gmail.fatal(await runChunked(ids, async (id) => { await Gmail.req(`/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' }); done.push(id); }, { chunkSize: 10, pauseMs: 120, onProgress: (n) => t.update(`Membuang ${n}/${ids.length} email…`) }));
+      } else {
+        for (let i = 0; i < ids.length; i += 1000) {
+          const part = ids.slice(i, i + 1000);
+          await Gmail.req('/messages/batchModify', { method: 'POST', body: { ids: part, removeLabelIds: [kind === 'archive' ? 'INBOX' : 'UNREAD'] } });
+          done.push(...part);
+        }
+      }
+    } catch (e) { toast(e.message, 'error'); }
+    t.close();
+    Busy.end();
+    if (!done.length) return;
+    LogQ.add({ batch_id: LogQ.newBatch('G'), action_type: 'MAIL_CLEANED', item_id: `gmail:${Auth.active}`, old_name: `${meta[0]}: ${fmtNum(done.length)} email`, new_name: `Gmail ${Auth.active} · filter "${this.q() || 'semua'}"` });
+    LogQ.flush();
+    const undo = async () => {
+      const u = toast('Membatalkan…', 'loading');
+      try {
+        if (kind === 'trash') await runChunked(done, (id) => Gmail.req(`/messages/${encodeURIComponent(id)}/untrash`, { method: 'POST' }).catch(() => {}), { chunkSize: 10, pauseMs: 120 });
+        else {
+          const back = kind === 'read' ? done.filter((id) => wasUnread.has(id) || st.allMode) : done;
+          for (let i = 0; i < back.length; i += 1000) await Gmail.req('/messages/batchModify', { method: 'POST', body: { ids: back.slice(i, i + 1000), addLabelIds: [kind === 'archive' ? 'INBOX' : 'UNREAD'] } });
+        }
+        toast('Dibatalkan.', 'success');
+      } catch (e) { toast(e.message, 'error'); }
+      u.close();
+      this.boot();
+    };
+    toast(`${fmtNum(done.length)} email ${meta[1]}.`, 'success', { action: { label: 'Undo', onClick: undo }, duration: 9000 });
+    const gone = new Set(done);
+    const leaves = kind === 'trash' || (kind === 'archive' && st.filter === 'inbox') || (kind === 'read' && /is:unread/.test(this.q()));
+    if (leaves) st.list = st.list.filter((m) => !gone.has(m.id));
+    else st.list.forEach((m) => { if (gone.has(m.id)) m.labelIds = (m.labelIds || []).filter((l) => l !== (kind === 'archive' ? 'INBOX' : 'UNREAD')); });
+    st.sel.clear(); st.allMode = false;
+    if (st.att && leaves) st.att.items = st.att.items.filter((x) => !gone.has(x.msgId));
+    this.render();
+    Gmail.req('/profile').then((p) => { st.profile = p; return Promise.all(MAIL_LABELS.map(([id]) => Gmail.req(`/labels/${id}`).then((l) => { st.labels[id] = l; }).catch(() => {}))); }).then(() => { if (Views.current === 'mail') this.render(); }).catch(() => {});
+  },
+
+  async download(x) {
+    const t = toast(`Mengunduh ${x.name}…`, 'loading');
+    try {
+      const blob = await Gmail.attachmentBlob(x);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = x.name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    } catch (e) { toast(e.message, 'error'); }
+    t.close();
+  },
+
+  /** Simpan lampiran ke Drive › Lampiran Gmail › <tahun>; opsional buang emailnya setelah semua lampirannya tersimpan. */
+  async saveToDrive(list, thenTrash) {
+    if (!list.length) return;
+    if (thenTrash && !(await confirmDialog({ title: `Pindahkan ${list.length} lampiran ke Drive?`, icon: 'archive-restore', message: `Lampiran disimpan ke <b>My Drive › Lampiran Gmail</b>, lalu email asalnya dibuang ke Sampah Gmail agar ruang lega. Email yang lampirannya gagal disimpan <b>tidak</b> dibuang.`, confirmText: 'Pindahkan' }))) return;
+    Busy.begin('Menyimpan lampiran');
+    const t = toast(`Menyimpan ${list.length} lampiran ke Drive…`, 'loading');
+    const batch = LogQ.newBatch('L');
+    const resolver = new FolderResolver({ batchId: batch });
+    const rootId = X.rootId || (await Drive.get('root', 'id')).id;
+    const okMsg = new Map();
+    const failMsg = new Set();
+    let ok = 0;
+    await runChunked(list, async (x) => {
+      try {
+        const m = this.st.msgById.get(x.msgId);
+        const year = String(new Date(m && m.date ? m.date : Date.now()).getFullYear());
+        const dir = await resolver.ensurePath(rootId, ['Lampiran Gmail', year]);
+        const blob = await Gmail.attachmentBlob(x);
+        const f = await uploadFile(blob, { name: x.name, parents: [dir.id], mimeType: x.mimeType, description: m ? `Dari email "${m.subject}" — ${m.from.email}` : '' }, () => {});
+        LogQ.add({ batch_id: batch, action_type: 'FILE_UPLOADED', item_id: f.id, old_name: x.name, new_name: `${dir.label} › ${f.name}`, new_parent_id: dir.id });
+        okMsg.set(x.msgId, (okMsg.get(x.msgId) || 0) + 1);
+        ok++;
+      } catch (e) { failMsg.add(x.msgId); console.warn(e); }
+    }, { chunkSize: 3, pauseMs: 150 });
+    LogQ.flush();
+    t.close();
+    Busy.end();
+    if (ok) toast(`${ok} lampiran tersimpan di My Drive › Lampiran Gmail.`, 'success');
+    if (list.length - ok) toast(`${list.length - ok} lampiran gagal disimpan.`, 'error');
+    if (thenTrash) {
+      const ids = [...okMsg.keys()].filter((id) => !failMsg.has(id));
+      if (ids.length) {
+        const done = [];
+        await runChunked(ids, async (id) => { try { await Gmail.req(`/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' }); done.push(id); } catch (e) { /* lewati */ } }, { chunkSize: 10, pauseMs: 120 });
+        if (done.length) {
+          LogQ.add({ batch_id: batch, action_type: 'MAIL_CLEANED', item_id: `gmail:${Auth.active}`, old_name: `Lampiran dipindah ke Drive, ${fmtNum(done.length)} email dibuang`, new_name: `Gmail ${Auth.active} · ${ok} lampiran → My Drive › Lampiran Gmail` });
+          LogQ.flush();
+          const gone = new Set(done);
+          this.st.att.items = this.st.att.items.filter((x) => !gone.has(x.msgId));
+          this.st.list = this.st.list.filter((m) => !gone.has(m.id));
+          toast(`${done.length} email dibuang ke Sampah Gmail.`, 'success');
+        }
+      }
+    }
+    if (this.st.att) this.st.att.sel.clear();
+    this.render();
+  }
+};
+
+/* =====================================================================
+ *  34. GOOGLE FOTO → DRIVE (Google Photos Picker API)
+ *  Sejak 2025 aplikasi pihak ketiga hanya boleh membaca foto yang DIPILIH
+ *  pengguna di jendela Google Foto. Alur: buat sesi → pengguna memilih →
+ *  tampilkan galeri pilihan → salin ke Drive (per tahun/bulan) → hapus asli
+ *  di Google Foto secara manual bila ingin menghemat ruang.
+ * ===================================================================== */
+const PHOTOS_SCOPE = 'https://www.googleapis.com/auth/photospicker.mediaitems.readonly';
+const PICKER_API = 'https://photospicker.googleapis.com/v1';
+const MONTHS_ID = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+
+const Photos = {
+  async req(path, { method = 'GET', query = {}, body } = {}) {
+    const url = new URL(PICKER_API + path);
+    Object.entries(query).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, v); });
+    try {
+      const r = await gfetch(url.toString(), { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+      if (r.status === 204) return null;
+      const t = await r.text();
+      return t ? JSON.parse(t) : null;
+    } catch (e) {
+      const msg = String((e.details && e.details.error && e.details.error.message) || e.message || '');
+      if (e.status === 403 && /scope|insufficient/i.test(`${e.reason} ${msg}`)) { e.code = 'noScope'; e.message = 'Izin Google Foto belum diberikan. Klik "Hubungkan Google Foto".'; }
+      else if (e.status === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(`${e.reason} ${msg}`)) { e.code = 'apiOff'; e.message = 'Google Photos Picker API belum diaktifkan. Buka console.cloud.google.com → Library → "Google Photos Picker API" → Enable.'; }
+      throw e;
+    }
+  },
+  secs(d) { return Math.max(1, parseFloat(String(d || '5s')) || 5); },
+  /** Byte asli: foto "=d", video "=dv". Memakai token akun aktif. */
+  async bytes(item, suffix) {
+    const r = await fetch(`${item.mediaFile.baseUrl}${suffix}`, { headers: { Authorization: `Bearer ${Auth.tokenFor(Auth.active)}` } });
+    if (!r.ok) throw new ApiError(`Google Foto menolak unduhan (HTTP ${r.status}).`, { status: r.status });
+    return r.blob();
+  }
+};
+
+const PhotosView = {
+  st: null,
+  reset() { this.st = { email: Auth.active, phase: Auth.hasScope(Auth.active, PHOTOS_SCOPE) ? 'ready' : 'connect', err: '', session: null, waiting: false, items: [], sel: new Set(), thumbs: new Map(), corsBlocked: false, dest: 'auto', picked: null, running: null, result: null }; },
+
+  render() {
+    if (!this.st || this.st.email !== Auth.active) this.reset();
+    const el = $('#view-photos');
+    if (!el) return;
+    const st = this.st;
+    const qp = quotaParts(X.quota);
+    el.innerHTML = `<div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div><h1 class="text-xl font-extrabold tracking-tight">Google Foto → Drive</h1>
+          <p class="mt-1 text-sm text-slate-500 dark:text-zinc-400">Pilih foto &amp; video dari galeri Google Foto <b>${esc(Auth.active)}</b>, lalu salin ke folder Drive yang rapi per tahun/bulan.${qp ? ` Gmail &amp; Google Foto memakai <b>${fmtSize(qp.other)}</b>.` : ''}</p></div>
+        <a class="${C.btnOutline}" target="_blank" rel="noopener" href="https://photos.google.com/?authuser=${encodeURIComponent(Auth.active)}">${ic('external-link', 'size-4')}Buka Google Foto</a>
+      </div>
+      <div class="mt-5">${st.phase === 'connect' ? this.connectHtml() : this.mainHtml()}</div></div>`;
+    this.bind(el);
+  },
+
+  connectHtml() {
+    const st = this.st;
+    return `<div class="${C.card} mx-auto max-w-2xl p-6 text-center">
+      <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-fuchsia-50 text-fuchsia-600 dark:bg-fuchsia-500/10 dark:text-fuchsia-300">${ic('images', 'size-7')}</div>
+      <h2 class="mt-3 text-lg font-bold">Hubungkan Google Foto</h2>
+      <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-zinc-400">Izin yang diminta hanya <b>membaca foto/video yang Anda pilih sendiri</b> di jendela Google Foto (Picker API). DriveTidy tidak dapat melihat foto lain di galeri Anda.</p>
+      ${st.err ? `<div class="mx-auto mt-4 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.err)}</div>` : ''}
+      <button data-pconnect class="${C.btnPrimary} mt-5">${ic('plug', 'size-4')}Hubungkan Google Foto</button>
+      <details class="mx-auto mt-5 max-w-md text-left text-xs text-slate-500 dark:text-zinc-400"><summary class="cursor-pointer font-semibold">Gagal / muncul error? Cek pengaturan Google Cloud</summary>
+        <ol class="mt-2 list-decimal space-y-1 pl-5"><li>console.cloud.google.com → <b>APIs &amp; Services → Library</b> → cari <b>Google Photos Picker API</b> → <b>Enable</b>.</li>
+        <li><b>Google Auth Platform → Data Access</b> → Add or remove scopes → tempel <code>${PHOTOS_SCOPE}</code> → Add to table → Save.</li></ol></details></div>`;
+  },
+
+  mainHtml() {
+    const st = this.st;
+    const steps = `<div class="grid gap-2 sm:grid-cols-3">${[['1', 'Pilih di Google Foto', 'Jendela Google Foto terbuka — pilih foto/video lalu klik "Selesai".'], ['2', 'Periksa galeri', 'Foto pilihan tampil di sini; hapus centang yang tidak perlu.'], ['3', 'Salin ke Drive', 'Tersimpan di My Drive › Google Foto › tahun › bulan.']].map(([n, t, d]) => `<div class="${C.card} flex gap-3 p-3.5"><span class="grid size-7 shrink-0 place-items-center rounded-full bg-brand-600 text-xs font-bold text-white">${n}</span><span><b class="block text-sm">${t}</b><span class="text-xs text-slate-500 dark:text-zinc-400">${d}</span></span></div>`).join('')}</div>`;
+    if (st.running) {
+      const r = st.running;
+      return `${steps}<div class="${C.card} mt-4 p-6 text-center"><div class="text-sm font-semibold">Menyalin ${r.done}/${r.total} ke Drive…</div><div class="mt-1 truncate text-xs text-slate-500">${esc(r.name || '')}</div><div class="mx-auto mt-3 max-w-md">${progressBar((r.done / Math.max(1, r.total)) * 100, { active: true })}</div><div class="mt-2 text-xs text-slate-500">${fmtSize(r.bytes)} tersalin</div></div>`;
+    }
+    const res = st.result ? this.resultHtml() : '';
+    if (!st.items.length) {
+      return `${steps}${res}<div class="${C.card} mt-4 p-10 text-center">
+        <div class="mx-auto grid size-14 place-items-center rounded-2xl bg-fuchsia-50 text-fuchsia-600 dark:bg-fuchsia-500/10 dark:text-fuchsia-300">${ic(st.waiting ? 'loader-circle' : 'images', `size-7 ${st.waiting ? 'spin' : ''}`)}</div>
+        <p class="mt-3 text-sm text-slate-600 dark:text-zinc-300">${st.waiting ? 'Menunggu Anda memilih foto di jendela Google Foto… Klik <b>Selesai</b> di sana bila sudah.' : 'Belum ada foto yang dipilih.'}</p>
+        ${st.err ? `<div class="mx-auto mt-3 max-w-md rounded-xl bg-rose-50 p-3 text-left text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${esc(st.err)}</div>` : ''}
+        <div class="mt-4 flex justify-center gap-2"><button data-ppick class="${C.btnPrimary}">${ic('image-plus', 'size-4')}${st.waiting ? 'Buka Ulang Jendela Google Foto' : 'Pilih dari Google Foto'}</button>${st.waiting ? `<button data-pcancel class="${C.btnGhost}">Batal</button>` : ''}</div>
+        <p class="mt-3 text-xs text-slate-500">Maksimal 2.000 item per pilihan. Bisa diulang beberapa kali.</p></div>`;
+    }
+    const sel = st.items.filter((m) => st.sel.has(m.id));
+    const photos = st.items.filter((m) => m.type !== 'VIDEO').length;
+    return `${res}<div class="flex flex-wrap items-center gap-2">
+        <label class="flex items-center gap-2 text-sm font-semibold"><input type="checkbox" data-pall ${sel.length === st.items.length ? 'checked' : ''}>Pilih semua</label>
+        <span class="text-xs text-slate-500">${fmtNum(st.items.length)} item · ${fmtNum(photos)} foto · ${fmtNum(st.items.length - photos)} video</span>
+        <span class="ml-auto flex gap-2"><button data-ppick class="${C.btnOutline}">${ic('image-plus', 'size-4')}Pilih Lagi</button><button data-pclear class="${C.btnGhost}">Kosongkan</button></span></div>
+      ${st.corsBlocked ? `<div class="mt-3 rounded-xl bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">${ic('info', 'mr-1 inline size-3.5')}Pratinjau gambar diblokir browser. Foto tetap bisa disalin${Cfg.get().gasUrl ? ' (lewat Apps Script bila perlu)' : ''}.</div>` : ''}
+      <div class="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6 xl:grid-cols-8">${st.items.map((m) => {
+        const on = st.sel.has(m.id);
+        const th = st.thumbs.get(m.id);
+        const d = m.createTime ? new Date(m.createTime) : null;
+        return `<button data-pitem="${esc(m.id)}" class="group relative aspect-square overflow-hidden rounded-xl border-2 ${on ? 'border-brand-500' : 'border-transparent opacity-60'} bg-slate-100 dark:bg-zinc-800" title="${esc(m.mediaFile.filename || '')}">
+          ${th ? `<img src="${th}" alt="" class="size-full object-cover">` : `<span class="grid size-full place-items-center">${ic(m.type === 'VIDEO' ? 'film' : 'image', 'size-6 text-slate-400')}</span>`}
+          ${m.type === 'VIDEO' ? `<span class="absolute bottom-1 left-1 grid size-6 place-items-center rounded-full bg-black/55 text-white">${ic('play', 'size-3')}</span>` : ''}
+          <span class="absolute right-1 top-1 grid size-5 place-items-center rounded-full ${on ? 'bg-brand-600 text-white' : 'bg-white/90 text-transparent'}">${ic('check', 'size-3.5')}</span>
+          ${d ? `<span class="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/60 px-1.5 pb-1 pt-3 text-right text-[10px] text-white">${d.getDate()} ${MONTHS_ID[d.getMonth()].slice(0, 3)} ${d.getFullYear()}</span>` : ''}</button>`;
+      }).join('')}</div>
+      <div class="${C.card} sticky bottom-3 mt-4 flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center">
+        <div class="flex-1 space-y-1.5 text-sm">
+          <label class="flex items-center gap-2"><input type="radio" name="pdest" value="auto" ${st.dest === 'auto' ? 'checked' : ''}>My Drive › <b>Google Foto › tahun › bulan</b> (otomatis dari tanggal foto)</label>
+          <label class="flex flex-wrap items-center gap-2"><input type="radio" name="pdest" value="pick" ${st.dest === 'pick' ? 'checked' : ''}>Folder pilihan: <button data-ppickdir class="${C.btnOutline} px-2.5 py-1 text-xs">${ic('folder-search', 'size-3.5')}${st.picked ? esc(st.picked.path || st.picked.name) : 'Pilih folder…'}</button></label></div>
+        <button data-pimport class="${C.btnPrimary}" ${sel.length && (st.dest === 'auto' || st.picked) ? '' : 'disabled'}>${ic('hard-drive-upload', 'size-4')}Salin ${fmtNum(sel.length)} ke Drive</button></div>`;
+  },
+
+  resultHtml() {
+    const r = this.st.result;
+    return `<div class="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-200">
+      <div class="flex flex-wrap items-center gap-2 font-semibold">${ic('circle-check', 'size-5')}${fmtNum(r.ok)} item tersalin ke Drive (${fmtSize(r.bytes)})${r.skipped ? ` · ${fmtNum(r.skipped)} sudah ada, dilewati` : ''}${r.fail.length ? ` · <span class="text-rose-700 dark:text-rose-300">${r.fail.length} gagal</span>` : ''}</div>
+      <p class="mt-1 text-xs">Foto asli <b>masih ada di Google Foto</b> (API Google tidak mengizinkan aplikasi menghapusnya). Agar ruang penyimpanan lega, hapus foto yang sudah tersalin langsung di Google Foto, lalu kosongkan Sampah-nya.</p>
+      ${r.fail.length ? `<div class="mt-2 max-h-28 overflow-y-auto text-xs">${r.fail.map((x) => `<div>• ${esc(x)}</div>`).join('')}</div>` : ''}
+      <div class="mt-2 flex flex-wrap gap-2">${r.folderId ? `<a class="${C.btnOutline} px-2.5 py-1 text-xs" target="_blank" rel="noopener" href="https://drive.google.com/drive/folders/${encodeURIComponent(r.folderId)}?authuser=${encodeURIComponent(Auth.active)}">${ic('folder-open', 'size-3.5')}Buka folder di Drive</a>` : ''}
+        <a class="${C.btnOutline} px-2.5 py-1 text-xs" target="_blank" rel="noopener" href="https://photos.google.com/?authuser=${encodeURIComponent(Auth.active)}">${ic('trash-2', 'size-3.5')}Hapus di Google Foto</a>
+        ${r.logs.length ? `<button data-pundo class="${C.btnGhost} px-2.5 py-1 text-xs">${ic('undo-2', 'size-3.5')}Undo salinan</button>` : ''}</div></div>`;
+  },
+
+  bind(el) {
+    const st = this.st;
+    const c = $('[data-pconnect]', el);
+    if (c) c.onclick = async () => { try { await Auth.grant(PHOTOS_SCOPE, Auth.active); this.reset(); } catch (e) { st.err = e.message; } this.render(); };
+    const pk = $$('[data-ppick]', el);
+    pk.forEach((b) => { b.onclick = () => this.pick(); });
+    const cn = $('[data-pcancel]', el);
+    if (cn) cn.onclick = () => { st.waiting = false; st.session = null; this.render(); };
+    const cl = $('[data-pclear]', el);
+    if (cl) cl.onclick = () => { st.thumbs.forEach((u) => URL.revokeObjectURL(u)); st.thumbs.clear(); st.items = []; st.sel.clear(); this.render(); };
+    const all = $('[data-pall]', el);
+    if (all) all.onchange = () => { st.items.forEach((m) => (all.checked ? st.sel.add(m.id) : st.sel.delete(m.id))); this.render(); };
+    $$('[data-pitem]', el).forEach((b) => { b.onclick = () => { const id = b.dataset.pitem; if (st.sel.has(id)) st.sel.delete(id); else st.sel.add(id); this.render(); }; });
+    $$('input[name="pdest"]', el).forEach((r) => { r.onchange = () => { st.dest = r.value; this.render(); }; });
+    const pd = $('[data-ppickdir]', el);
+    if (pd) pd.onclick = async () => { const d = await FolderPicker.open({ title: 'Simpan foto di folder…', confirmText: 'Simpan di Sini' }); if (d) { st.picked = d; st.dest = 'pick'; } this.render(); };
+    const im = $('[data-pimport]', el);
+    if (im) im.onclick = () => this.importSelected();
+    const u = $('[data-pundo]', el);
+    if (u) u.onclick = () => Undo.run(st.result.logs);
+  },
+
+  /** Membuka jendela Google Foto. Jendela dibuka dulu (masih dalam klik) agar tidak diblokir popup. */
+  async pick() {
+    const st = this.st;
+    const win = window.open('about:blank', 'dtp-photos-picker', 'width=1100,height=760');
+    st.err = '';
+    try {
+      if (!st.session || !st.waiting) st.session = await Photos.req('/sessions', { method: 'POST', body: {} });
+      const uri = `${st.session.pickerUri}${String(st.session.pickerUri).includes('?') ? '' : '/autoclose'}`;
+      if (win) win.location.href = uri; else window.open(uri, '_blank');
+      st.waiting = true;
+      this.render();
+      this.poll(st.session.id);
+    } catch (e) {
+      if (win) win.close();
+      if (e.code === 'noScope') st.phase = 'connect';
+      st.err = e.message;
+      st.waiting = false;
+      this.render();
+    }
+  },
+
+  async poll(sessionId) {
+    const st = this.st;
+    const t0 = Date.now();
+    let s = st.session;
+    const limit = Photos.secs(s.pollingConfig && s.pollingConfig.timeoutIn) * 1000 || 30 * 60000;
+    while (st.waiting && st.session && st.session.id === sessionId) {
+      await sleep(Photos.secs(s.pollingConfig && s.pollingConfig.pollInterval) * 1000);
+      if (!st.waiting || !st.session || st.session.id !== sessionId) return;
+      try { s = await Photos.req(`/sessions/${encodeURIComponent(sessionId)}`); } catch (e) { st.err = e.message; st.waiting = false; this.render(); return; }
+      if (s.mediaItemsSet) break;
+      if (Date.now() - t0 > limit) { st.err = 'Waktu memilih foto habis. Klik "Pilih dari Google Foto" lagi.'; st.waiting = false; st.session = null; this.render(); return; }
+    }
+    if (!st.waiting) return;
+    try {
+      let pageToken = '';
+      const got = [];
+      do {
+        const r = await Photos.req('/mediaItems', { query: { sessionId, pageSize: 100, pageToken } });
+        (r.mediaItems || []).forEach((m) => got.push(m));
+        pageToken = r.nextPageToken || '';
+      } while (pageToken && got.length < 2000);
+      const known = new Set(st.items.map((m) => m.id));
+      got.forEach((m) => { m._at = Date.now(); if (!known.has(m.id)) { st.items.push(m); st.sel.add(m.id); } });
+      st.items.sort((a, b) => String(b.createTime).localeCompare(String(a.createTime)));
+      toast(`${got.length} item dipilih dari Google Foto.`, 'success');
+    } catch (e) { st.err = e.message; }
+    Photos.req(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
+    st.waiting = false;
+    st.session = null;
+    if (Views.current === 'photos') this.render();
+    this.loadThumbs();
+  },
+
+  async loadThumbs() {
+    const st = this.st;
+    const todo = st.items.filter((m) => !st.thumbs.has(m.id));
+    await runChunked(todo, async (m) => {
+      try {
+        const r = await fetch(`${m.mediaFile.baseUrl}=w240-h240-c`, { headers: { Authorization: `Bearer ${Auth.tokenFor(Auth.active)}` } });
+        if (!r.ok) return;
+        st.thumbs.set(m.id, URL.createObjectURL(await r.blob()));
+      } catch (e) { st.corsBlocked = true; }
+    }, { chunkSize: 6, pauseMs: 30, onProgress: (n, total) => { if ((n % 12 === 0 || n === total) && Views.current === 'photos' && !st.running) this.render(); } });
+  },
+
+  async importSelected() {
+    const st = this.st;
+    const list = st.items.filter((m) => st.sel.has(m.id));
+    if (!list.length) return;
+    const stale = list.some((m) => Date.now() - (m._at || 0) > 55 * 60000);
+    if (stale) { toast('Tautan foto dari Google sudah kedaluwarsa (60 menit). Klik "Pilih Lagi" untuk memilih ulang.', 'error'); return; }
+    const batch = LogQ.newBatch('F');
+    const resolver = new FolderResolver({ batchId: batch });
+    const rootId = X.rootId || (await Drive.get('root', 'id')).id;
+    const res = { ok: 0, skipped: 0, bytes: 0, fail: [], logs: [], folderId: st.dest === 'pick' && st.picked ? st.picked.id : null, doneIds: [] };
+    st.running = { done: 0, total: list.length, bytes: 0, name: '' };
+    st.result = null;
+    Busy.begin('Menyalin dari Google Foto');
+    this.render();
+    let relayOff = false;
+    await runChunked(list, async (m) => {
+      const name = m.mediaFile.filename || `${m.type === 'VIDEO' ? 'video' : 'foto'}_${m.id.slice(-8)}`;
+      try {
+        let dir;
+        if (st.dest === 'pick' && st.picked) dir = { id: st.picked.id, label: st.picked.path || st.picked.name };
+        else {
+          const d = new Date(m.createTime || Date.now());
+          dir = await resolver.ensurePath(rootId, ['Google Foto', String(d.getFullYear()), `${pad(d.getMonth() + 1)} ${MONTHS_ID[d.getMonth()]}`]);
+          if (!res.folderId) res.folderId = (await resolver.ensure(rootId, 'Google Foto')).id;
+        }
+        const dup = await Drive.list({ q: `'${qEsc(dir.id)}' in parents and trashed = false and appProperties has { key='dtp_photo_id' and value='${qEsc(m.id)}' }`, pageSize: 1, fields: 'files(id)' });
+        if (dup.files && dup.files.length) { res.skipped++; return; }
+        const suffix = m.type === 'VIDEO' ? '=dv' : '=d';
+        const meta = { name, parents: [dir.id], mimeType: m.mediaFile.mimeType || undefined, appProperties: { dtp_photo_id: m.id }, ...(m.createTime ? { createdTime: m.createTime } : {}) };
+        let f;
+        let size = 0;
+        try {
+          const blob = await Photos.bytes(m, suffix);
+          size = blob.size;
+          f = await uploadFile(blob, meta, () => {});
+        } catch (e) {
+          // Browser memblokir unduhan langsung (CORS) → coba lewat Apps Script milik Anda.
+          if (!(e instanceof TypeError)) throw e;
+          st.corsBlocked = true;
+          if (relayOff || !Cfg.get().gasUrl) throw new Error('Browser memblokir unduhan langsung dari Google Foto. Pasang Apps Script (akses "Anyone") agar foto disalin lewat server Anda.');
+          try { f = await Backend.gasCall('relayPhoto', { base_url: m.mediaFile.baseUrl, video: m.type === 'VIDEO', name, mime_type: meta.mimeType || '', parent_id: dir.id, photo_id: m.id, created_time: m.createTime || '' }, 1); size = Number(f.size) || 0; } catch (e2) { relayOff = true; throw new Error(`Diblokir browser & Apps Script tidak bisa dihubungi (${e2.message})`); }
+        }
+        res.ok++;
+        res.bytes += size;
+        res.doneIds.push(m.id);
+        res.logs.push(LogQ.add({ batch_id: batch, action_type: 'PHOTOS_IMPORTED', item_id: f.id, old_name: `Google Foto › ${name}`, new_name: `${dir.label} › ${f.name || name}`, new_parent_id: dir.id }));
+      } catch (e) { res.fail.push(`${name}: ${e.message}`); } finally {
+        st.running.done++;
+        st.running.bytes = res.bytes;
+        st.running.name = name;
+        if (Views.current === 'photos') this.render();
+      }
+    }, { chunkSize: 3, pauseMs: 120 });
+    LogQ.flush();
+    Busy.end();
+    st.running = null;
+    st.result = res;
+    const done = new Set(res.doneIds);
+    st.items = st.items.filter((m) => !done.has(m.id));
+    st.sel = new Set([...st.sel].filter((id) => !done.has(id)));
+    Analysis.dirty = true;
+    if (res.ok) toast(`${res.ok} foto/video tersalin ke Drive.`, 'success');
+    this.render();
   }
 };
 
