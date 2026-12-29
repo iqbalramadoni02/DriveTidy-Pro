@@ -5792,6 +5792,7 @@ const NAV = [
   { header: 'Kelola' },
   { id: 'drives', label: 'Kelola Drive', icon: 'server' },
   { id: 'tools', label: 'Alat Kelola Data', icon: 'toolbox' },
+  { id: 'trash', label: 'Sampah', icon: 'trash-2' },
   { id: 'rules', label: 'Aturan & Kategori', icon: 'list-filter' },
   { id: 'logs', label: 'Log & Undo', icon: 'history' },
   { id: 'settings', label: 'Pengaturan', icon: 'settings' }
@@ -5799,8 +5800,8 @@ const NAV = [
 
 const Views = {
   current: 'explorer',
-  titles: { dashboard: 'Beranda & Aktivitas', alldrives: 'Semua Drive', explorer: 'Explorer', drives: 'Kelola Drive', tools: 'Alat Kelola Data', rules: 'Aturan & Kategori', logs: 'Log & Undo', settings: 'Pengaturan', files: 'Semua File per Jenis', mail: 'Bersihkan Gmail', photos: 'Google Foto → Drive' },
-  VIEWS: ['dashboard', 'alldrives', 'explorer', 'files', 'mail', 'photos', 'drives', 'tools', 'rules', 'logs', 'settings'],
+  titles: { dashboard: 'Beranda & Aktivitas', alldrives: 'Semua Drive', explorer: 'Explorer', drives: 'Kelola Drive', tools: 'Alat Kelola Data', rules: 'Aturan & Kategori', logs: 'Log & Undo', settings: 'Pengaturan', files: 'Semua File per Jenis', mail: 'Bersihkan Gmail', photos: 'Google Foto → Drive', trash: 'Sampah' },
+  VIEWS: ['dashboard', 'alldrives', 'explorer', 'files', 'mail', 'photos', 'drives', 'tools', 'trash', 'rules', 'logs', 'settings'],
 
   avatar(p, cls = 'size-8 text-xs') {
     const initials = String((p && (p.name || p.email)) || '?').split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((s) => s[0].toUpperCase()).join('');
@@ -5840,6 +5841,7 @@ const Views = {
           <section id="view-mail" class="hidden"></section>
           <section id="view-photos" class="hidden"></section>
           <section id="view-drives" class="hidden"></section>
+          <section id="view-trash" class="hidden"></section>
           <section id="view-tools" class="hidden"></section>
           <section id="view-rules" class="hidden"></section>
           <section id="view-logs" class="hidden"></section>
@@ -5896,6 +5898,7 @@ const Views = {
         ${n.id === 'logs' && LogQ.pending.length ? `<span class="${C.badge} bg-amber-100 text-amber-700">${LogQ.pending.length}</span>` : ''}
         ${n.id === 'quick' ? `<span class="${C.badge} bg-gradient-to-r from-brand-600 to-teal-500 text-white">1 klik</span>` : ''}
         ${n.id === 'tools' ? `<span class="${C.badge} bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">8</span>` : ''}
+        ${n.id === 'trash' && X.quota && Number(X.quota.usageInDriveTrash) > 0 ? `<span class="${C.badge} bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">${fmtSize(X.quota.usageInDriveTrash)}</span>` : ''}
         ${n.id === 'alldrives' ? `<span class="${C.badge} bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400">${Object.keys(Auth.sessions).length}</span>` : ''}</button>`;
     }).join('');
     $$('[data-nav]', $('#nav')).forEach((b) => {
@@ -5952,6 +5955,7 @@ const Views = {
   renderQuota() {
     const el = $('#quota');
     if (!el) return;
+    if ($('#nav')) this.renderNav();
     const q = X.quota;
     if (!q) { el.innerHTML = ''; return; }
     const used = Number(q.usage) || 0;
@@ -5993,6 +5997,7 @@ const Views = {
     if (name === 'files') FilesView.render();
     if (name === 'mail') MailView.render();
     if (name === 'photos') PhotosView.render();
+    if (name === 'trash') TrashView.render();
     if (name === 'rules') RulesView.render();
     if (name === 'logs') LogsView.render();
     if (name === 'settings') SettingsView.render();
@@ -6098,6 +6103,8 @@ const App = {
     DashboardView.reset();
     DrivesView.reset();
     ToolsView.reset();
+    TrashView.st = null;
+    FilesView.st = null;
     Views.show(firstView);
     SessionUI.start();
     try {
@@ -7258,7 +7265,7 @@ const DataOps = {
     if (!ok.length) { toast('Tidak ada item yang dapat dipindahkan ke Sampah (izin tidak cukup).', 'warning'); return []; }
     if (confirm && !(await confirmDialog({
       title: `Pindahkan ${ok.length} item ke Sampah?`, icon: 'trash-2', danger: true, confirmText: 'Pindahkan ke Sampah',
-      message: `${this.names(ok)}<p class="mt-3 text-xs">Total ${fmtSize(ok.reduce((a, f) => a + sizeOf(f), 0))}. Item di Sampah masih bisa dipulihkan selama 30 hari (Alat Kelola Data → Sampah, atau Undo di Log).</p>${ok.length < items.length ? `<p class="mt-1 text-xs text-amber-600">${items.length - ok.length} item dilewati karena tidak ada izin.</p>` : ''}`
+      message: `${this.names(ok)}<p class="mt-3 text-xs">Total ${fmtSize(ok.reduce((a, f) => a + sizeOf(f), 0))}. Item di Sampah masih bisa dipulihkan selama 30 hari (menu <b>Sampah</b>, atau Undo di Log).</p>${ok.length < items.length ? `<p class="mt-1 text-xs text-amber-600">${items.length - ok.length} item dilewati karena tidak ada izin.</p>` : ''}`
     }))) return [];
     const r = await this.run(ok, async (it, batch) => {
       await Drive.update(it.id, { trashed: true }, { fields: 'id,trashed' });
@@ -7268,43 +7275,50 @@ const DataOps = {
     return r.done;
   },
 
-  async restore(items) {
+  /** api/email: akun pemilik Sampah (default akun aktif). Akun lain: tidak dicatat sebagai undo. */
+  async restore(items, { api = Drive, email = Auth.active, parentOf = null } = {}) {
+    const own = email === Auth.active;
     const r = await this.run(items, async (it, batch) => {
-      await Drive.update(it.id, { trashed: false }, { fields: 'id,trashed' });
-      return LogQ.add({ batch_id: batch, action_type: 'FILE_RESTORED', item_id: it.id, old_name: 'Sampah', new_name: it.name, new_parent_id: (it.parents || []).join(',') });
-    }, { verb: 'Memulihkan', batch: LogQ.newBatch('X'), okMsg: (n) => `${n} item dipulihkan ke lokasi asalnya.` });
-    if (r.done.length) Analysis.dirty = true;
+      const dest = parentOf && parentOf(it);
+      if (dest && dest.id && !(it.parents || []).includes(dest.id)) {
+        await api.req(`/files/${encodeURIComponent(it.id)}`, { method: 'PATCH', body: { trashed: false }, query: { fields: 'id,trashed,parents', addParents: dest.id, removeParents: (it.parents || []).join(',') } });
+      } else await api.update(it.id, { trashed: false }, { fields: 'id,trashed' });
+      if (!own) return null;
+      return LogQ.add({ batch_id: batch, action_type: 'FILE_RESTORED', item_id: it.id, old_name: 'Sampah', new_name: dest && dest.id ? `${dest.path || dest.name} › ${it.name}` : it.name, new_parent_id: dest && dest.id ? dest.id : (it.parents || []).join(',') });
+    }, { verb: 'Memulihkan', batch: LogQ.newBatch('X'), okMsg: (n) => `${n} item dipulihkan${parentOf ? '' : ' ke lokasi asalnya'}.`, undoLogs: own && !parentOf });
+    if (r.done.length && own) Analysis.dirty = true;
     return r.done;
   },
 
-  async deleteForever(items) {
+  async deleteForever(items, { api = Drive, email = Auth.active, where = 'Sampah' } = {}) {
+    const folders = items.filter(isFolder).length;
     const ok = await promptDialog({
       title: `Hapus permanen ${items.length} item?`, label: 'Ketik HAPUS untuk konfirmasi', icon: 'file-x', confirmText: 'Hapus Permanen',
-      hint: `${this.names(items, 4)}<p class="mt-2 font-semibold text-rose-600">Tidak dapat di-undo dan tidak dapat dipulihkan.</p>`, validate: (v) => (v === 'HAPUS' ? '' : 'Ketik HAPUS (huruf besar).')
+      hint: `${this.names(items, 4)}<p class="mt-2 text-xs">Total ${fmtSize(items.reduce((a, f) => a + (f._contentSize || sizeOf(f)), 0))}${folders ? ` · ${folders} folder dihapus beserta seluruh isinya` : ''}.</p><p class="mt-1 font-semibold text-rose-600">Tidak dapat di-undo dan tidak dapat dipulihkan.</p>`, validate: (v) => (v === 'HAPUS' ? '' : 'Ketik HAPUS (huruf besar).')
     });
     if (!ok) return [];
     const r = await this.run(items, async (it, batch) => {
-      await Drive.remove(it.id);
-      return LogQ.add({ batch_id: batch, action_type: 'FILE_DELETED', item_id: it.id, old_name: `Sampah › ${it.name}` });
+      await api.remove(it.id);
+      return LogQ.add({ batch_id: batch, action_type: 'FILE_DELETED', item_id: it.id, old_name: `${email === Auth.active ? '' : `${email} › `}${where} › ${it.name}` });
     }, { verb: 'Menghapus permanen', batch: LogQ.newBatch('X'), okMsg: (n) => `${n} item dihapus permanen.`, undoLogs: false });
     return r.done;
   },
 
-  async emptyTrash(count, size) {
+  async emptyTrash(count, size, { api = Drive, email = Auth.active, driveId = '', label = 'My Drive' } = {}) {
     const ok = await promptDialog({
       title: 'Kosongkan Sampah?', label: 'Ketik HAPUS untuk konfirmasi', icon: 'trash', confirmText: 'Kosongkan Sampah',
-      hint: `<b>${fmtNum(count)}</b> item (${fmtSize(size)}) di Sampah My Drive akan dihapus permanen. <span class="font-semibold text-rose-600">Tidak dapat dipulihkan.</span>`, validate: (v) => (v === 'HAPUS' ? '' : 'Ketik HAPUS (huruf besar).')
+      hint: `<b>${fmtNum(count)}</b> item (${fmtSize(size)}) di Sampah <b>${esc(label)}</b>${email !== Auth.active ? ` milik ${esc(email)}` : ''} akan dihapus permanen. <span class="font-semibold text-rose-600">Tidak dapat dipulihkan.</span>`, validate: (v) => (v === 'HAPUS' ? '' : 'Ketik HAPUS (huruf besar).')
     });
     if (!ok) return false;
     const t = toast('Mengosongkan Sampah…', 'loading');
     try {
-      await Drive.req('/files/trash', { method: 'DELETE', allDrives: false });
-      LogQ.add({ batch_id: LogQ.newBatch('X'), action_type: 'TRASH_EMPTIED', new_name: `${fmtNum(count)} item · ${fmtSize(size)} dihapus permanen` });
+      await api.req('/files/trash', { method: 'DELETE', allDrives: false, query: driveId ? { driveId } : {} });
+      LogQ.add({ batch_id: LogQ.newBatch('X'), action_type: 'TRASH_EMPTIED', new_name: `${email === Auth.active ? '' : `${email} · `}${label}: ${fmtNum(count)} item · ${fmtSize(size)} dihapus permanen` });
       LogQ.flush();
       t.update('Sampah dikosongkan. Kuota penyimpanan akan diperbarui oleh Google dalam beberapa menit.', 'success');
-      Drive.about().then((a) => { X.quota = a.storageQuota; Views.renderQuota(); }).catch(() => {});
+      api.about().then((a) => { if (email === Auth.active) { X.quota = a.storageQuota; Views.renderQuota(); } }).catch(() => {});
       return true;
-    } catch (e) { t.update(`Gagal mengosongkan Sampah: ${e.message}`, 'error'); return false; }
+    } catch (e) { t.update(`Gagal mengosongkan Sampah: ${e.status === 403 ? 'hanya Pengelola (Manager) Shared Drive yang bisa mengosongkan Sampah-nya.' : e.message}`, 'error'); return false; }
   },
 
   /** Mencabut akses "siapa saja dengan link" (dan opsional akses domain/organisasi). */
@@ -9659,6 +9673,306 @@ const PhotosView = {
     Analysis.dirty = true;
     if (res.ok) toast(`${res.ok} foto/video tersalin ke Drive.`, 'success');
     this.render();
+  }
+};
+
+/* =====================================================================
+ *  35. KELOLA SAMPAH — lihat, cari, pulihkan, pulihkan ke folder lain,
+ *  hapus permanen, dan kosongkan Sampah (My Drive / Shared Drive, semua akun).
+ *  Catatan Google: tanggal dibuang (trashedTime) hanya tersedia untuk Shared Drive;
+ *  untuk My Drive dipakai catatan Log aplikasi bila ada. Item di Sampah dihapus
+ *  otomatis oleh Google setelah 30 hari.
+ * ===================================================================== */
+const TRASH_FIELDS = `nextPageToken,files(${FILE_FIELDS},quotaBytesUsed,explicitlyTrashed,trashedTime,trashingUser(displayName,emailAddress))`;
+const TRASH_SORTS = [['size', 'Terbesar'], ['recent', 'Terbaru dibuang'], ['name', 'Nama A–Z'], ['old', 'Terlama diubah']];
+const TRASH_SIZES = [['all', 'Semua ukuran', 0], ['1', '≥ 1 MB', MB], ['10', '≥ 10 MB', 10 * MB], ['100', '≥ 100 MB', 100 * MB]];
+const TRASH_DAYS = 30;
+
+const TrashView = {
+  st: null,
+  reset() {
+    this.st = { email: Auth.active, source: 'my', drives: null, items: null, top: [], quota: null, loading: false, err: '', sel: new Set(), q: '', kind: 'all', size: 'all', sort: 'size', limit: 200, paths: new Map(), token: 0 };
+  },
+  api() { return Drive.as(this.st.email); },
+  sourceLabel() { const st = this.st; if (st.source === 'my') return 'My Drive'; const d = (st.drives || []).find((x) => x.id === st.source); return d ? d.name : 'Shared Drive'; },
+
+  /** Kapan dibuang: trashedTime (Shared Drive) → atau catatan Log FILE_TRASHED aplikasi ini. */
+  trashedAt(f) {
+    if (f.trashedTime) return f.trashedTime;
+    if (this.st.email !== Auth.active) return '';
+    const l = WS.logs.filter((x) => x.item_id === f.id && x.action_type === 'FILE_TRASHED' && x.status === 'COMPLETED').sort(sortLogsDesc)[0];
+    return l ? l.timestamp : '';
+  },
+  daysLeft(f) { const t = this.trashedAt(f); if (!t) return null; return Math.max(0, TRASH_DAYS - Math.floor((Date.now() - new Date(t).getTime()) / 86400000)); },
+
+  async load() {
+    const st = this.st;
+    const token = ++st.token;
+    st.loading = true; st.err = ''; st.items = null; st.top = []; st.sel.clear();
+    this.render();
+    const api = this.api();
+    try {
+      if (!st.drives) st.drives = await api.drives().catch(() => []);
+      const params = st.source === 'my'
+        ? { q: "trashed = true and 'me' in owners", corpora: 'user', fields: TRASH_FIELDS, pageSize: 1000 }
+        : { q: 'trashed = true', corpora: 'drive', driveId: st.source, fields: TRASH_FIELDS, pageSize: 1000 };
+      const list = (await api.listAll(params, { max: 20000 })).map(decorate);
+      if (token !== st.token) return;
+      // Item "teratas" = yang dibuang langsung; isi folder yang ikut terbuang dihitung ke folder induknya.
+      const ids = new Set(list.map((f) => f.id));
+      const stats = aggregateSizes(list);
+      const top = list.filter((f) => f.explicitlyTrashed !== false || !(f.parents || []).some((p) => ids.has(p)));
+      top.forEach((f) => {
+        if (isFolder(f)) { const s = stats.get(f.id) || { size: 0, files: 0, folders: 0 }; f._contentSize = s.size; f._contentFiles = s.files; f._contentFolders = s.folders; }
+      });
+      st.items = list;
+      st.top = top;
+      if (st.source === 'my') api.about().then((a) => { st.quota = a.storageQuota; if (st.email === Auth.active) { X.quota = a.storageQuota; Views.renderQuota(); } if (Views.current === 'trash') this.renderHead(); }).catch(() => {});
+      this.resolvePaths(top, token);
+    } catch (e) { if (token === st.token) st.err = e.message; }
+    if (token !== st.token) return;
+    st.loading = false;
+    if (Views.current === 'trash') this.render();
+  },
+
+  /** Jalur folder asal (dibaca bertahap, di-cache). */
+  async resolvePaths(top, token) {
+    const st = this.st;
+    const api = this.api();
+    const cache = new Map();
+    const trashedIds = new Set((st.items || []).map((f) => f.id));
+    const byId = new Map((st.items || []).map((f) => [f.id, f]));
+    const node = async (id) => {
+      if (cache.has(id)) return cache.get(id);
+      const job = api.get(id, 'id,name,parents,driveId,trashed').catch(() => null);
+      cache.set(id, job);
+      return job;
+    };
+    const pathOf = async (pid) => {
+      const names = [];
+      let id = pid;
+      for (let i = 0; i < 12 && id; i++) {
+        if (st.source !== 'my' && id === st.source) { names.unshift(this.sourceLabel()); return names.join(' › '); }
+        const f = byId.get(id) || await node(id);
+        if (!f) { names.unshift('…'); break; }
+        if (!f.parents || !f.parents.length) { names.unshift(st.source === 'my' ? 'My Drive' : f.name); return names.join(' › '); }
+        names.unshift(f.name);
+        id = f.parents[0];
+      }
+      return names.join(' › ');
+    };
+    const todo = top.filter((f) => f.parents && f.parents[0] && !st.paths.has(f.parents[0]));
+    const uniq = [...new Set(todo.map((f) => f.parents[0]))].slice(0, 300);
+    await runChunked(uniq, async (pid) => {
+      const p = await pathOf(pid);
+      st.paths.set(pid, { path: p, inTrash: trashedIds.has(pid) });
+    }, { chunkSize: 5, pauseMs: 60, onProgress: (n, total) => { if (token === st.token && (n % 15 === 0 || n === total) && Views.current === 'trash') this.renderList(); } });
+  },
+
+  shown() {
+    const st = this.st;
+    const q = normText(st.q.trim());
+    const min = (TRASH_SIZES.find((x) => x[0] === st.size) || TRASH_SIZES[0])[2];
+    let out = st.top.filter((f) => {
+      if (st.kind === 'folder' ? !isFolder(f) : st.kind !== 'all' && (isFolder(f) || kindOf(f) !== st.kind)) return false;
+      if (min && (f._contentSize ?? sizeOf(f)) < min) return false;
+      return !q || normText(f.name).includes(q);
+    });
+    const sz = (f) => f._contentSize ?? sizeOf(f);
+    const coll = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
+    out = out.slice().sort((a, b) => st.sort === 'size' ? sz(b) - sz(a)
+      : st.sort === 'recent' ? String(this.trashedAt(b) || b.modifiedTime).localeCompare(String(this.trashedAt(a) || a.modifiedTime))
+        : st.sort === 'old' ? String(a.modifiedTime).localeCompare(String(b.modifiedTime))
+          : coll.compare(a.name || '', b.name || ''));
+    return out;
+  },
+
+  render() {
+    if (!this.st || !Auth.sessions[this.st.email]) this.reset();
+    const el = $('#view-trash');
+    if (!el) return;
+    Tip.init();
+    const st = this.st;
+    if (!st.items && !st.loading && !st.err) { this.load(); return; }
+    const accounts = Object.keys(Auth.sessions);
+    el.innerHTML = `<div class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div><h1 class="text-xl font-extrabold tracking-tight">Sampah</h1>
+          <p class="mt-1 text-sm text-slate-500 dark:text-zinc-400">Pulihkan, hapus permanen, atau kosongkan Sampah. Google menghapus otomatis item yang sudah ${TRASH_DAYS} hari di Sampah.</p></div>
+        <div class="flex flex-wrap gap-2"><button data-treload class="${C.btnOutline}">${ic(st.loading ? 'loader-circle' : 'refresh-cw', `size-4 ${st.loading ? 'spin' : ''}`)}Muat Ulang</button>
+          <button data-tempty class="${C.btnDanger}" ${st.top.length ? '' : 'disabled'}>${ic('trash', 'size-4')}Kosongkan Sampah</button></div>
+      </div>
+      <div class="mt-4 flex flex-col gap-2 sm:flex-row">
+        ${accounts.length > 1 ? `<select id="tr-acc" class="${C.input} sm:w-72">${accounts.map((e) => `<option value="${esc(e)}" ${e === st.email ? 'selected' : ''} ${Auth.isValid(e) ? '' : 'disabled'}>${esc(e)}${Auth.isValid(e) ? '' : ' (perlu masuk ulang)'}</option>`).join('')}</select>` : ''}
+        <select id="tr-src" class="${C.input} sm:w-72"><option value="my" ${st.source === 'my' ? 'selected' : ''}>Sampah My Drive</option>${(st.drives || []).map((d) => `<option value="${esc(d.id)}" ${st.source === d.id ? 'selected' : ''}>Shared Drive: ${esc(d.name)}</option>`).join('')}</select>
+      </div>
+      <div id="tr-head" class="mt-4">${this.headHtml()}</div>
+      <div class="no-scrollbar -mx-1 mt-4 flex gap-1.5 overflow-x-auto px-1 pb-1 lg:flex-wrap">${[['all', 'Semua', 'layers'], ['folder', 'Folder', 'folder'], ...FILE_KINDS.map((k) => [k.id, k.label, k.icon])].map(([id, l, i]) => {
+        const n = id === 'all' ? st.top.length : id === 'folder' ? st.top.filter(isFolder).length : st.top.filter((f) => !isFolder(f) && kindOf(f) === id).length;
+        return `<button data-tkind="${id}" class="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${st.kind === id ? 'border-brand-500 bg-brand-600 text-white' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300'}">${ic(i, 'size-3.5')}${l}<span class="${st.kind === id ? 'text-white/80' : 'text-slate-400'}">${n}</span></button>`;
+      }).join('')}</div>
+      <div class="mt-3 flex flex-col gap-2 sm:flex-row">
+        <div class="relative flex-1">${ic('search', 'pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400')}<input id="tr-q" value="${esc(st.q)}" placeholder="Cari nama item di Sampah…" class="${C.input} pl-9"></div>
+        <select id="tr-size" class="${C.input} sm:w-40">${TRASH_SIZES.map(([v, l]) => `<option value="${v}" ${st.size === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <select id="tr-sort" class="${C.input} sm:w-48">${TRASH_SORTS.map(([v, l]) => `<option value="${v}" ${st.sort === v ? 'selected' : ''}>Urut: ${l}</option>`).join('')}</select>
+      </div>
+      <div id="tr-list" class="mt-3">${this.listHtml()}</div>
+    </div><div id="tr-bulk"></div>`;
+    this.bind(el);
+    this.renderBulk();
+  },
+  renderHead() { const h = $('#tr-head'); if (h) h.innerHTML = this.headHtml(); },
+  renderList() { const l = $('#tr-list'); if (!l) return; l.innerHTML = this.listHtml(); this.bindList(l); this.renderBulk(); },
+
+  headHtml() {
+    const st = this.st;
+    if (!st.items) return '';
+    const all = st.items.filter((f) => !isFolder(f));
+    const total = all.reduce((a, f) => a + sizeOf(f), 0);
+    const soon = st.top.filter((f) => { const d = this.daysLeft(f); return d !== null && d <= 7; }).length;
+    const qp = st.source === 'my' ? quotaParts(st.quota) : null;
+    const kpi = (icon, label, val, sub, cls = '') => `<div class="${C.card} p-3.5"><div class="flex items-center gap-2 text-xs font-semibold text-slate-500 dark:text-zinc-400">${ic(icon, 'size-4')}${label}</div><div class="mt-1 text-xl font-extrabold tabular-nums ${cls}">${val}</div><div class="text-[11px] text-slate-500">${sub}</div></div>`;
+    return `<div class="grid grid-cols-2 gap-2 lg:grid-cols-4">
+      ${kpi('trash-2', 'Item dibuang', fmtNum(st.top.length), `${fmtNum(st.items.length - st.top.length)} item lain ikut di dalam folder`)}
+      ${kpi('hard-drive', 'Ukuran di Sampah', fmtSize(total), `${fmtNum(all.length)} file · ${esc(this.sourceLabel())}`)}
+      ${qp ? kpi('cloud', 'Menurut Google', fmtSize(qp.trash), qp.limit ? `${((qp.trash / qp.limit) * 100).toFixed(1)}% dari kuota akun` : 'kuota bersama organisasi') : kpi('users', 'Shared Drive', esc(this.sourceLabel()), 'hanya Pengelola yang bisa menghapus permanen')}
+      ${kpi('alarm-clock', 'Terhapus otomatis ≤ 7 hari', fmtNum(soon), 'dari item yang tanggal dibuangnya diketahui', soon ? 'text-amber-600' : '')}
+    </div>`;
+  },
+
+  listHtml() {
+    const st = this.st;
+    if (st.err) return `<div class="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-300">${ic('circle-alert', 'mr-1 inline size-4')}${esc(st.err)}</div>`;
+    if (!st.items) return `<div class="${C.card} p-10 text-center text-sm text-slate-500">${ic('loader-circle', 'mx-auto mb-3 size-7 spin text-brand-500')}Membaca isi Sampah…</div>`;
+    const rows = this.shown();
+    if (!st.top.length) return `<div class="${C.card} p-10 text-center">${ic('sparkles', 'mx-auto mb-2 size-8 text-emerald-500')}<div class="text-sm font-semibold">Sampah kosong</div><div class="text-xs text-slate-500">Tidak ada item di Sampah ${esc(this.sourceLabel())}.</div></div>`;
+    if (!rows.length) return `<div class="${C.card} p-8 text-center text-sm text-slate-500">Tidak ada item yang cocok dengan filter.</div>`;
+    const show = rows.slice(0, st.limit);
+    const allOn = show.every((f) => st.sel.has(f.id));
+    return `<div class="${C.card} overflow-x-auto"><table class="w-full min-w-[820px] table-fixed text-sm">
+      <thead class="border-b border-slate-100 bg-slate-50/80 text-left text-xs text-slate-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400"><tr>
+        <th class="w-11 py-2.5 pl-4"><input type="checkbox" data-tall ${allOn ? 'checked' : ''} aria-label="Pilih semua"></th><th class="py-2.5">Nama</th><th class="w-[28%] py-2.5">Lokasi asal</th>
+        <th class="w-36 py-2.5">Dibuang</th><th class="w-24 py-2.5 pr-3 text-right">Ukuran</th><th class="w-12"></th></tr></thead>
+      <tbody class="divide-y divide-slate-100 dark:divide-zinc-800">${show.map((f) => {
+        const meta = itemMeta(f);
+        const on = st.sel.has(f.id);
+        const p = f.parents && f.parents[0] ? st.paths.get(f.parents[0]) : null;
+        const at = this.trashedAt(f);
+        const left = this.daysLeft(f);
+        const by = f.trashingUser && f.trashingUser.emailAddress && f.trashingUser.emailAddress !== st.email ? ` · oleh ${f.trashingUser.displayName || f.trashingUser.emailAddress}` : '';
+        return `<tr data-tid="${esc(f.id)}" class="${on ? 'bg-rose-50/60 dark:bg-rose-500/10' : 'hover:bg-slate-50 dark:hover:bg-zinc-800/40'}">
+          <td class="py-2 pl-4"><input type="checkbox" data-tsel ${on ? 'checked' : ''} aria-label="Pilih"></td>
+          <td class="py-2 pr-2"><div class="flex min-w-0 items-center gap-3"><span class="grid size-8 shrink-0 place-items-center rounded-lg ${meta.bg}">${ic(meta.icon, `size-4 ${meta.color}`)}</span>
+            <span class="min-w-0"><span class="block truncate font-medium text-slate-800 dark:text-zinc-100" title="${esc(f.name)}">${esc(f.name)}</span><span class="block truncate text-[11px] text-slate-500">${isFolder(f) ? `Folder · ${fmtNum(f._contentFiles || 0)} file${f._contentFolders ? ` · ${fmtNum(f._contentFolders)} subfolder` : ''}` : esc(typeLabel(f))}</span></span></div></td>
+          <td class="py-2 pr-2 text-xs text-slate-500 dark:text-zinc-400"><span class="block truncate" title="${esc(p ? p.path : '')}">${p ? `${ic('folder', 'mr-1 inline size-3.5 text-amber-500')}${esc(p.path)}` : f.parents && f.parents[0] ? '<span class="skeleton inline-block h-3 w-24"></span>' : '—'}</span>${p && p.inTrash ? '<span class="text-[10px] text-amber-600">folder asal juga di Sampah</span>' : ''}</td>
+          <td class="py-2 text-xs text-slate-500 dark:text-zinc-400">${at ? `${fmtDate(at)}<span class="block text-[10px] ${left <= 7 ? 'font-semibold text-amber-600' : 'text-slate-400'}">terhapus otomatis ±${left} hari lagi${esc(by)}</span>` : `<span data-tip="Google tidak memberi tanggal dibuang untuk My Drive. Tanggal tampil bila item dibuang lewat DriveTidy.">—</span>`}</td>
+          <td class="py-2 pr-3 text-right text-xs font-semibold tabular-nums text-slate-600 dark:text-zinc-300">${fmtSize(f._contentSize ?? sizeOf(f))}</td>
+          <td class="py-2 pr-2 text-right"><button data-tmenu class="grid size-8 place-items-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-zinc-800" aria-label="Menu">${ic('ellipsis-vertical', 'size-4')}</button></td></tr>`;
+      }).join('')}</tbody></table>
+      <div class="flex items-center justify-between border-t border-slate-100 px-4 py-2.5 text-xs text-slate-500 dark:border-zinc-800">
+        <span>Menampilkan ${fmtNum(show.length)} dari ${fmtNum(rows.length)} item · ${fmtSize(rows.reduce((a, f) => a + (f._contentSize ?? sizeOf(f)), 0))}</span>
+        ${rows.length > show.length ? `<button data-tmore class="font-semibold text-brand-700 hover:underline dark:text-brand-300">Tampilkan lebih banyak</button>` : ''}</div></div>`;
+  },
+
+  renderBulk() {
+    const el = $('#tr-bulk');
+    if (!el) return;
+    const st = this.st;
+    const items = st.top.filter((f) => st.sel.has(f.id));
+    if (!items.length) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-3 lg:pl-72"><div class="anim-in pointer-events-auto flex w-full max-w-2xl flex-wrap items-center gap-1.5 rounded-2xl border border-rose-200 bg-white/95 px-2.5 py-2 shadow-2xl backdrop-blur dark:border-rose-900 dark:bg-zinc-900/95">
+      <button data-tb="clear" class="${C.btnIcon} size-8" title="Batal pilih">${ic('x', 'size-4')}</button>
+      <span class="mr-auto text-sm font-semibold"><b class="text-rose-700 dark:text-rose-300">${fmtNum(items.length)}</b> item · ${fmtSize(items.reduce((a, f) => a + (f._contentSize ?? sizeOf(f)), 0))}</span>
+      <button data-tb="restore" class="${C.btnGhost} px-2.5 py-1.5">${ic('undo-2', 'size-4')}<span class="hidden sm:inline">Pulihkan</span></button>
+      <button data-tb="restoreto" class="${C.btnGhost} px-2.5 py-1.5">${ic('folder-input', 'size-4')}<span class="hidden sm:inline">Pulihkan ke…</span></button>
+      <button data-tb="delete" class="${C.btnDanger} px-2.5 py-1.5">${ic('file-x', 'size-4')}Hapus Permanen</button></div></div>`;
+    el.firstElementChild.onclick = (e) => {
+      const b = e.target.closest('[data-tb]');
+      if (!b) return;
+      if (b.dataset.tb === 'clear') { st.sel.clear(); this.renderList(); }
+      else this.act(b.dataset.tb, items);
+    };
+  },
+
+  bind(el) {
+    const st = this.st;
+    $('[data-treload]', el).onclick = () => { st.drives = null; st.paths.clear(); this.load(); };
+    $('[data-tempty]', el).onclick = () => this.empty();
+    const acc = $('#tr-acc', el);
+    if (acc) acc.onchange = () => { const email = acc.value; this.reset(); this.st.email = email; this.load(); };
+    $('#tr-src', el).onchange = (e) => { st.source = e.target.value; st.paths.clear(); st.quota = null; this.load(); };
+    $$('[data-tkind]', el).forEach((b) => { b.onclick = () => { st.kind = b.dataset.tkind; st.limit = 200; st.sel.clear(); this.render(); }; });
+    const q = $('#tr-q', el);
+    q.oninput = debounce(() => { st.q = q.value; st.limit = 200; this.renderList(); }, 200);
+    $('#tr-size', el).onchange = (e) => { st.size = e.target.value; this.renderList(); };
+    $('#tr-sort', el).onchange = (e) => { st.sort = e.target.value; this.renderList(); };
+    this.bindList(el);
+  },
+
+  bindList(el) {
+    const st = this.st;
+    const all = $('[data-tall]', el);
+    if (all) all.onchange = () => { this.shown().slice(0, st.limit).forEach((f) => (all.checked ? st.sel.add(f.id) : st.sel.delete(f.id))); this.renderList(); };
+    const more = $('[data-tmore]', el);
+    if (more) more.onclick = () => { st.limit += 300; this.renderList(); };
+    $$('[data-tid]', el).forEach((tr) => {
+      const f = st.top.find((x) => x.id === tr.dataset.tid);
+      if (!f) return;
+      $('[data-tsel]', tr).onchange = (e) => { if (e.target.checked) st.sel.add(f.id); else st.sel.delete(f.id); this.renderList(); };
+      $('[data-tmenu]', tr).onclick = (e) => openMenu(e.currentTarget, [
+        { label: 'Pulihkan ke lokasi asal', icon: 'undo-2', onClick: () => this.act('restore', [f]) },
+        { label: 'Pulihkan ke folder lain…', icon: 'folder-input', onClick: () => this.act('restoreto', [f]) },
+        { label: 'Buka di Google Drive', icon: 'external-link', onClick: () => window.open(driveLink(f, st.email), '_blank', 'noopener') },
+        { divider: true },
+        { label: 'Hapus permanen', icon: 'file-x', danger: true, onClick: () => this.act('delete', [f]) }
+      ]);
+    });
+  },
+
+  gone(ids) {
+    const st = this.st;
+    const set = new Set(ids);
+    // isi folder yang dipulihkan/dihapus ikut keluar dari daftar Sampah
+    let changed = true;
+    while (changed) { changed = false; (st.items || []).forEach((f) => { if (!set.has(f.id) && (f.parents || []).some((p) => set.has(p))) { set.add(f.id); changed = true; } }); }
+    st.items = (st.items || []).filter((f) => !set.has(f.id));
+    st.top = st.top.filter((f) => !set.has(f.id));
+    ids.forEach((id) => st.sel.delete(id));
+    this.render();
+    if (st.source === 'my') this.api().about().then((a) => { st.quota = a.storageQuota; if (st.email === Auth.active) { X.quota = a.storageQuota; Views.renderQuota(); } if (Views.current === 'trash') this.renderHead(); }).catch(() => {});
+  },
+
+  async act(kind, items) {
+    const st = this.st;
+    const opts = { api: this.api(), email: st.email };
+    const refreshOwn = () => { if (st.email !== Auth.active) return; Analysis.data = null; Analysis.dirty = true; FolderSize.autoTried.delete(Auth.active); };
+    if (kind === 'restore') {
+      // Folder asalnya juga masih di Sampah → item dipulihkan ke akar Drive agar tetap terlihat.
+      const trashedIds = new Set((st.items || []).map((f) => f.id));
+      const orphan = items.filter((f) => (f.parents || []).some((p) => trashedIds.has(p) && !items.some((x) => x.id === p)));
+      let root = null;
+      if (orphan.length) root = st.source === 'my' ? { id: (await opts.api.get('root', 'id')).id, name: 'My Drive', path: 'My Drive' } : { id: st.source, name: this.sourceLabel(), path: this.sourceLabel() };
+      const done = await DataOps.restore(items, orphan.length ? { ...opts, parentOf: (f) => (orphan.includes(f) ? root : null) } : opts);
+      if (orphan.length && done.length) toast(`${orphan.length} item dipulihkan ke ${root.path} karena folder asalnya masih di Sampah.`, 'info');
+      if (done.length) { this.gone(done); refreshOwn(); }
+    }
+    if (kind === 'restoreto') {
+      const dest = await FolderPicker.open({ title: `Pulihkan ${items.length} item ke…`, confirmText: 'Pulihkan ke Sini', api: opts.api });
+      if (!dest) return;
+      const done = await DataOps.restore(items, { ...opts, parentOf: () => dest });
+      if (done.length) { this.gone(done); refreshOwn(); }
+    }
+    if (kind === 'delete') {
+      const done = await DataOps.deleteForever(items, { ...opts, where: `Sampah ${this.sourceLabel()}` });
+      if (done.length) this.gone(done);
+    }
+  },
+
+  async empty() {
+    const st = this.st;
+    const files = (st.items || []).filter((f) => !isFolder(f));
+    const ok = await DataOps.emptyTrash(st.top.length, files.reduce((a, f) => a + sizeOf(f), 0), { api: this.api(), email: st.email, driveId: st.source === 'my' ? '' : st.source, label: this.sourceLabel() });
+    if (ok) { st.items = []; st.top = []; st.sel.clear(); this.render(); }
   }
 };
 
